@@ -380,7 +380,7 @@ filter:
     #       日志里的「远程:N」只统计下面未注释的条目数量。
     - https://cdn.jsdelivr.net/gh/hululu1068/AdGuard-Rule@main/rule/domain.txt
     #- https://cdn.jsdelivr.net/gh/hululu1068/AdGuard-Rule@main/rule/domain.txt
-    - https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt
+    #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt
     #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
   update_interval: 24
   # 拦截统一返回 NXDOMAIN（2026-10-30）：

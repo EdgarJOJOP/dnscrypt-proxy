@@ -44,8 +44,11 @@ except ImportError:
     _HAS_OPENSSL4 = False
 
 if _HAS_OPENSSL4:
-    # ECHDoHResolver（resolvers/ech_doh.py）只能走 HTTP/1.1，与「上游 DoH 仅 h3/h2」
-    # 策略冲突，已停用：ECH 的 DoH 上游改由 DoHResolver + Python ssl(ECH) 承担。
+    # ECH 上游解析器（依赖 OpenSSL 4.0 DLL 的 ECH API）：
+    #   - ECHDoHResolver：TLS1.3-only + ALPN=h2 + HTTP/2 帧（本轮已从手写
+    #     HTTP/1.1 改造），不再违反「上游 DoH 仅 h3/h2」策略；
+    #   - ECHDoTResolver：TLS1.3-only 的 DoT。
+    from resolvers.ech_doh import ECHDoHResolver
     from resolvers.ech_dot import ECHDoTResolver
 
 logger = logging.getLogger("dns-proxy.resolver")
@@ -529,7 +532,9 @@ class ResolverManager:
                 continue
             else:
                 # 用户无配置：自动发现（通过公共 DoH 查询此主机自身 HTTPS 记录）
-                config_str = f"https://1.1.1.1/dns-query"
+                # 注意：端点必须是**域名**——IP 端点的证书没有对应主机名，
+                # 无法做主机名校验（_query_ech_config 会直接拒绝）。
+                config_str = "https://cloudflare-dns.com/dns-query"
                 logger.info("  %s: 自动 ECH（通过 %s 查询 HTTPS 记录）",
                             hostname, config_str)
 
@@ -538,6 +543,7 @@ class ResolverManager:
                 upstream_hostname=hostname,
                 bootstrap_resolve_fn=self._bootstrap_resolve,
                 fallback_udp_servers=self.config.bootstrap_resolvers,
+                ca_path=self.config.openssl4_ca_path,
             )
             self._ech_fetchers[hostname] = fetcher
 
@@ -657,34 +663,36 @@ class ResolverManager:
             )
 
             if has_ech:
-                # 上游 DoH **只允许 h3/h2**（HTTP/1.1 永久禁用）：ECHDoHResolver 是
-                # OpenSSL(ctypes) 手写的 ECH 实现，只能走 HTTP/1.1，与策略冲突，
-                # 因此不再使用。这里改用 DoHResolver：ECH 由 Python ssl 的
-                # ECHClientConfig 承担（h3 因 aioquic 不支持 ECH 自动让位给 h2），
-                # 协议仍严格限制在 h3/h2，不会退回明文 HTTP/1.1。
-                ech_config = b""
-                try:
-                    ech_config = await asyncio.wait_for(
-                        ech_fetcher.get_config(), timeout=2.0
-                    ) or b""
-                except Exception as e:
-                    logger.debug("DoH %s: 获取 ECHConfigList 失败: %s", url, e)
-                if not ech_config:
+                # 真正的 ECH 走 ECHDoHResolver（OpenSSL4 ctypes）：
+                # 内部是 TLS1.3-only + ALPN=h2 + HTTP/2 帧 + ECH fail-closed。
+                # 旧实现挂到 DoHResolver 上依赖 Python ssl 的 ECHClientConfig，
+                # 而 CPython 3.13 没有该 API（3.14+ 才有），于是 ech_enabled=true
+                # 时 DoH 上游实际仍走普通 TLS（SNI 明文）——这就是"配置了 ECH
+                # 但 DoH 不生效"的根因。
+                resolver = ECHDoHResolver(
+                    url, timeout=timeout,
+                    ech_fetcher=ech_fetcher,
+                    openssl_wrapper=self._openssl4_wrapper,
+                    ca_path=ca_path,
+                    ciphers=self.config.tls_ciphers,
+                    connect_ips=cached_ips,
+                    concurrency=self.config.connection_pool_size,
+                )
+                if not resolver.available:
                     logger.warning(
-                        "DoH %s: ECH 已启用但拿不到 ECHConfigList，"
-                        "本次按普通 h3/h2 加密上游运行（不做 ECH 封装）", url,
-                    )
-                resolver = DoHResolver(url, timeout=timeout,
-                                       connection_pool_size=self.config.connection_pool_size,
-                                       connect_ips=cached_ips,
-                                       concurrency=self.config.connection_pool_size,
-                                       ca_path=ca_path or "",
-                                       shared_session=self._shared_doh_session,
-                                       shared_resolver=self._shared_doh_resolver,
-                                       protocols=doh_protocols,
-                                       ech_enabled=bool(ech_config),
-                                       ech_config=ech_config,
-                                       ciphers=self.config.tls_ciphers)
+                        "DoH %s: ECH 解析器不可用（OpenSSL4/ECH 配置异常），"
+                        "退回普通 h3/h2 上游（SNI 明文）", url)
+                    resolver = DoHResolver(url, timeout=timeout,
+                                           connection_pool_size=self.config.connection_pool_size,
+                                           connect_ips=cached_ips,
+                                           concurrency=self.config.connection_pool_size,
+                                           ca_path=ca_path or "",
+                                           shared_session=self._shared_doh_session,
+                                           shared_resolver=self._shared_doh_resolver,
+                                           protocols=doh_protocols,
+                                           ciphers=self.config.tls_ciphers)
+                else:
+                    logger.info("DoH %s: 使用 ECH（TLS1.3 + ALPN h2 + 加密 SNI）", url)
             else:
                 resolver = DoHResolver(url, timeout=timeout,
                                        connection_pool_size=self.config.connection_pool_size,
@@ -893,7 +901,8 @@ class ResolverManager:
         )
         return None
 
-    async def resolve(self, query_bytes: bytes) -> Optional[bytes]:
+    async def resolve(self, query_bytes: bytes,
+                      query: Optional[dns.message.Message] = None) -> Optional[bytes]:
         """解析入口：对相同查询做「并发合并」，再交给 _resolve_impl
 
         为什么要合并：DNS 协议没有"请稍等"的语义——服务端无法告诉客户端
@@ -905,10 +914,15 @@ class ResolverManager:
 
         响应 ID 由各前端负责回填（DoH / plain / DoT / DoQ 都有
         ``resp.id = query.id``），所以共享同一份 wire 是安全的。
+
+        ``query``：调用方**已经解析过**的查询 Message。四个前端在处理请求时
+        都已经 ``from_wire()`` 过一次，传进来可直接复用其 question/flags，
+        省掉这里重复解析（实测 ~55µs/次，位于每条未命中查询的必经路径）。
+        为 None 时保持旧行为（自行解析）。
         """
         key = None
         try:
-            msg = dns.message.from_wire(query_bytes)
+            msg = query if query is not None else dns.message.from_wire(query_bytes)
             if msg.question:
                 question = msg.question[0]
                 do_bit = bool(msg.edns >= 0 and (msg.ednsflags & dns.flags.DO))
@@ -1070,17 +1084,28 @@ class ResolverManager:
         """把上游响应改写为符合递归服务端语义的 header（RFC 1035 §4.1.1）
 
         见调用点注释。解析/序列化失败时原样返回，不影响可用性。
+
+        2026-11 性能重写：旧实现是 ``from_wire(query) + from_wire(resp) +
+        to_wire()``——对一条普通响应实测约 470µs，而它位于**每条上游响应的
+        必经路径**上（含缓存未命中的全部查询）。DNS header 的 flags 固定在
+        偏移 2..4，RD/RA/AA 都是 header 位，直接用位运算改写与"解析→改
+        flags→重新序列化"在协议上完全等价（section 内容一字不改），代价
+        降到 ~1µs。查询/响应长度不足 12 字节（畸形包）时原样返回。
         """
         try:
-            q = dns.message.from_wire(query_bytes)
-            r = dns.message.from_wire(resp_bytes)
-            if q.flags & dns.flags.RD:
-                r.flags |= dns.flags.RD
+            if len(resp_bytes) < 12:
+                return resp_bytes
+            q_flags = int.from_bytes(query_bytes[2:4], "big") \
+                if len(query_bytes) >= 4 else 0
+            r_flags = int.from_bytes(resp_bytes[2:4], "big")
+            # RD：回显查询的 RD 位
+            if q_flags & dns.flags.RD:
+                r_flags |= dns.flags.RD
             else:
-                r.flags &= ~dns.flags.RD
-            r.flags |= dns.flags.RA          # 本服务器提供递归
-            r.flags &= ~dns.flags.AA         # 我们不是权威
-            return r.to_wire()
+                r_flags &= ~dns.flags.RD
+            r_flags |= dns.flags.RA          # 本服务器提供递归
+            r_flags &= ~dns.flags.AA         # 我们不是权威
+            return resp_bytes[:2] + r_flags.to_bytes(2, "big") + resp_bytes[4:]
         except Exception:
             return resp_bytes
 

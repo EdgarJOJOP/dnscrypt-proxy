@@ -137,113 +137,25 @@ class ECHDoHResolver(BaseResolver):
                                 connect_ip=target if target != self._hostname else None,
                             )
                     except ConnectionError as e:
-                        err_msg = str(e)
-                        if "illegal parameter" in err_msg:
-                            logger.warning("ECHDoH %s: ECH 被服务器拒绝，"
-                                           "回退到 Python SSL（无 ECH）", self.url)
-                            # Python SSL fallback：优先使用自定义 CA（如果有），否则系统默认
-                            if self._ca_path:
-                                py_ctx = py_ssl.SSLContext(py_ssl.PROTOCOL_TLS_CLIENT)
-                                py_ctx.check_hostname = True
-                                py_ctx.verify_mode = py_ssl.CERT_REQUIRED
-                                try:
-                                    py_ctx.load_verify_locations(self._ca_path)
-                                except Exception as ca_e:
-                                    logger.warning("ECHDoH %s: 加载自定义 CA 失败: %s，"
-                                                   "使用系统默认 CA", self.url, ca_e)
-                                    py_ctx = py_ssl.create_default_context()
-                            else:
-                                py_ctx = py_ssl.create_default_context()
-                            py_ctx.minimum_version = py_ssl.TLSVersion.TLSv1_3
-                            py_ctx.maximum_version = py_ssl.TLSVersion.TLSv1_3
-                            py_ctx.set_ciphers(
-                                "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
-                                "TLS_CHACHA20_POLY1305_SHA256"
-                            )
-                            target_ip = target if target != self._hostname else None
-                            fallback_ip = target_ip or self._hostname
-                            try:
-                                reader, writer = await asyncio.wait_for(
-                                    asyncio.open_connection(
-                                        fallback_ip, self._port,
-                                        ssl=py_ctx,
-                                        server_hostname=self._hostname,
-                                    ),
-                                    timeout=self.timeout,
-                                )
-                            except OSError as conn_e:
-                                logger.debug("ECHDoH %s: Python SSL 连接失败: %s",
-                                             self.url, conn_e)
-                                raise ConnectionError(str(conn_e))
-
-                            # Python ssl 连接成功，直接发送 HTTP POST
-                            request_bytes = (
-                                f"POST {self._path} HTTP/1.1\r\n"
-                                f"Host: {self._hostname}\r\n"
-                                f"Content-Type: application/dns-message\r\n"
-                                f"Content-Length: {len(query_bytes)}\r\n"
-                                f"Connection: close\r\n"
-                                f"\r\n"
-                            ).encode("ascii") + query_bytes
-
-                            writer.write(request_bytes)
-                            await writer.drain()
-
-                            # 读取响应
-                            raw_response = b""
-                            while True:
-                                chunk = await asyncio.wait_for(
-                                    reader.read(65536), timeout=self.timeout
-                                )
-                                if not chunk:
-                                    break
-                                raw_response += chunk
-
-                            if not raw_response:
-                                logger.debug("ECHDoH %s: Python SSL 空响应", self.url)
-                                continue
-
-                            # 检查 HTTP 状态码
-                            if b"200" not in raw_response.split(b"\r\n")[0]:
-                                logger.debug("ECHDoH %s: Python SSL HTTP 非 200", self.url)
-                                continue
-
-                            # 提取 DNS 响应
-                            _, _, body = raw_response.partition(b"\r\n\r\n")
-                            if body:
-                                logger.info("ECHDoH %s 查询成功 (Python SSL)", self.url)
-                            return body if body else None
-                        else:
-                            raise
-
-                    # 2. 构造 HTTP POST 请求
-                    request_line = (
-                        f"POST {self._path} HTTP/1.1\r\n"
-                        f"Host: {self._hostname}\r\n"
-                        f"Content-Type: application/dns-message\r\n"
-                        f"Content-Length: {len(query_bytes)}\r\n"
-                        f"Connection: close\r\n"
-                        f"\r\n"
-                    ).encode("ascii") + query_bytes
-
-                    # 3. 发送请求
-                    await self._openssl.ech_write(
-                        ssl_ptr, bio_out, writer, request_line
-                    )
-
-                    # 4. 读取 HTTP 响应
-                    response_data = await self._read_http_response(
-                        ssl_ptr, bio_in, bio_out, reader, writer
-                    )
-
-                    if response_data is None:
-                        logger.debug("ECHDoH %s (%s) HTTP 响应为空，切换到下一地址", self.url, target)
+                        # ECH 严格模式：ECH 失败（服务器拒绝 / 不支持 / 状态
+                        # 非 SUCCESS）**绝不降级**。旧实现在这里回退到
+                        # "Python SSL 无 ECH + HTTP/1.1"，等于把 SNI 明文泄露
+                        # 并接受 HTTP/1.1，与项目安全策略（严格 TLS1.3、禁用
+                        # HTTP/1.1、ECH fail-closed）直接冲突。
+                        logger.warning("ECHDoH %s: ECH 连接失败，按严格策略拒绝"
+                                       "（不降级到无 ECH/HTTP1）: %s", self.url, e)
+                        raise
+                    # 2. HTTP/2 请求（ALPN 已由 OpenSSL wrapper 硬校验为 h2）
+                    #    项目策略禁用 HTTP/1.1：这里只发送 HTTP/2 帧，不再
+                    #    拼接 "POST /dns-query HTTP/1.1" 文本请求。
+                    dns_response = await self._h2_exchange(
+                        ssl_ptr, bio_in, bio_out, reader, writer,
+                        self._path, self._hostname, query_bytes)
+                    if dns_response is None:
+                        logger.debug("ECHDoH %s (%s) HTTP/2 响应为空，切换到下一地址",
+                                     self.url, target)
                         continue
-
-                    # 5. 从 HTTP 响应中提取 DNS 消息
-                    dns_response = self._extract_dns_response(response_data)
-                    if dns_response:
-                        logger.info("ECHDoH %s 查询成功 (ECH)", self.url)
+                    logger.info("ECHDoH %s 查询成功 (ECH+h2)", self.url)
                     return dns_response
 
                 except asyncio.TimeoutError as e:
@@ -286,64 +198,74 @@ class ECHDoHResolver(BaseResolver):
             logger.debug("ECHDoH %s:%d 全部失败: %s [%s]", self._hostname, self._port, last_error, type(last_error).__name__)
         return None
 
-    async def _read_http_response(self, ssl: int, bio_in: int, bio_out: int,
-                                   reader: asyncio.StreamReader,
-                                   writer: asyncio.StreamWriter) -> Optional[bytes]:
-        """读取完整的 HTTP 响应"""
-        response = b""
-        content_length = None
+    async def _flush_h2(self, conn, ssl_ptr, bio_out, writer):
+        """把 H2Connection 待发送的帧加密写出"""
+        data = conn.data_to_send()
+        if data:
+            await self._openssl.ech_write(ssl_ptr, bio_out, writer, data)
 
-        while True:
+    async def _h2_exchange(self, ssl_ptr: int, bio_in: int, bio_out: int,
+                           reader: asyncio.StreamReader,
+                           writer: asyncio.StreamWriter,
+                           path: str, host: str,
+                           query: bytes) -> Optional[bytes]:
+        """在 ECH TLS 流上执行一次 HTTP/2 POST（RFC 9113 + RFC 8484）。
+
+        为什么不再用 HTTP/1.1：项目策略明确禁用 HTTP/1.1（无头部压缩、易被
+        中间盒指纹/降级，且用户要求"拒绝任何明文语义"）。OpenSSL wrapper 已
+        把 ALPN 硬校验为 h2，这里用 h2 库手工驱动帧。
+        """
+        from h2.config import H2Configuration
+        from h2.connection import H2Connection
+        from h2.events import (DataReceived, ResponseReceived, StreamEnded,
+                               StreamReset)
+
+        conn = H2Connection(H2Configuration(client_side=True,
+                                            header_encoding="utf-8"))
+        conn.initiate_connection()
+        await self._flush_h2(conn, ssl_ptr, bio_out, writer)
+
+        sid = conn.get_next_available_stream_id()
+        conn.send_headers(sid, [
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", host),
+            (":path", path),
+            ("content-type", "application/dns-message"),
+            ("accept", "application/dns-message"),
+            ("content-length", str(len(query))),
+        ], end_stream=False)
+        conn.send_data(sid, query, end_stream=True)
+        await self._flush_h2(conn, ssl_ptr, bio_out, writer)
+
+        status = None
+        body = bytearray()
+        ended = False
+        while not ended:
             chunk = await self._openssl.ech_read(
-                ssl, bio_in, bio_out, reader, writer, self.timeout
-            )
+                ssl_ptr, bio_in, bio_out, reader, writer, self.timeout)
             if not chunk:
                 break
-            response += chunk
+            for ev in conn.receive_data(chunk):
+                if isinstance(ev, ResponseReceived):
+                    status = dict(ev.headers).get(":status")
+                elif isinstance(ev, DataReceived):
+                    body += ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, StreamEnded):
+                    if ev.stream_id == sid:
+                        ended = True
+                elif isinstance(ev, StreamReset):
+                    logger.debug("ECHDoH %s: H2 stream reset (code=%s)",
+                                 self.url, getattr(ev, "error_code", "?"))
+                    return None
+            await self._flush_h2(conn, ssl_ptr, bio_out, writer)
 
-            # 尝试解析 HTTP 头
-            if content_length is None and b"\r\n\r\n" in response:
-                header_part, _, body_part = response.partition(b"\r\n\r\n")
-                # 解析 Content-Length
-                for line in header_part.split(b"\r\n"):
-                    if line.lower().startswith(b"content-length:"):
-                        try:
-                            content_length = int(line.split(b":")[1].strip())
-                        except (ValueError, IndexError):
-                            pass
-                    # 检查 Content-Type
-                    if line.lower().startswith(b"content-type:"):
-                        ct = line.split(b":", 1)[1].strip()
-                        if b"application/dns-message" not in ct.lower():
-                            logger.warning("ECHDoH %s 响应 Content-Type 非 dns-message: %s",
-                                           self.url, ct.decode(errors="replace"))
-                    # 检查状态码
-                    if line.startswith(b"HTTP/"):
-                        if b"200" not in line:
-                            logger.debug("ECHDoH %s HTTP 状态异常: %s",
-                                         self.url, line.decode(errors="replace"))
-                            return None
-
-
-            # 如果 content-length 已知，等够数据
-            # 每次迭代都检查，避免跨 chunk 时无法返回
-            if content_length is not None:
-                _, _, current_body = response.partition(b"\r\n\r\n")
-                if len(current_body) >= content_length:
-                    return response
-            # 如果 content-length 未知，等到连接关闭
-            if content_length is None and response.endswith(b"\r\n\r\n"):
-                # 没有 Content-Length，继续读直到连接关闭
-                pass
-
-        return response if response else None
-
-    def _extract_dns_response(self, http_response: bytes) -> Optional[bytes]:
-        """从 HTTP 响应中提取 DNS 消息体"""
-        if b"\r\n\r\n" not in http_response:
+        if status is not None and str(status) != "200":
+            logger.debug("ECHDoH %s: H2 状态码 %s", self.url, status)
             return None
-        _, _, body = http_response.partition(b"\r\n\r\n")
-        return body if body else None
+        return bytes(body) if body else None
 
     async def close(self):
         """ECHDoH 解析器无需额外清理"""

@@ -38,10 +38,42 @@ SSL_OP_NO_TLSv1 = 1 << 26       # 0x04000000
 SSL_OP_NO_TLSv1_2 = 1 << 27     # 0x08000000
 SSL_OP_NO_TLSv1_1 = 1 << 28     # 0x10000000
 
+# TLS 版本号（RFC 8446 §4.2.1 / OpenSSL tls1.h）
+TLS1_3_VERSION = 0x0304
+TLS1_2_VERSION = 0x0303
+
+# SSL_VERIFY_* 模式
+SSL_VERIFY_NONE = 0
+
+# X509_V_OK（SSL_get_verify_result 成功值）
+X509_V_OK = 0
+
+# SSL_SESS_CACHE_CLIENT（TLS 1.3 session resumption）
+SSL_SESS_CACHE_CLIENT = 0x0001
+
+# 强制 ALPN = h2（项目策略：上游加密 DNS 禁用 HTTP/1.1）
+ALPN_H2 = b"\x02h2"
+# TLS 1.3 密码套件（RFC 8446 标准 AEAD 套件，按强度排序）
+TLS13_CIPHERS = (
+    "TLS_AES_256_GCM_SHA384:"
+    "TLS_CHACHA20_POLY1305_SHA256:"
+    "TLS_AES_128_GCM_SHA256"
+)
+# 只允许椭圆曲线密钥交换（排除 FFDHE；X448/P-521 作为后备）
+TLS13_GROUPS = "X25519:P-256:P-384:X448:P-521"
+# TLS 1.3 允许的签名算法（RSA 必须是 PSS；禁止 RSA PKCS#1 v1.5 与 SHA-1）
+TLS13_SIGALGS = (
+    "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:"
+    "ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:"
+    "rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:"
+    "ed25519:ed448"
+)
+
 # ECH handshake status (from OpenSSL 4.0 ech.h)
 SSL_ECH_STATUS_SUCCESS = 1          # ECH negotiated successfully
 SSL_ECH_STATUS_GREASE = 2           # ECH GREASE only
 SSL_ECH_STATUS_GREASE_ECH = 3       # GREASEd and got ECH in return
+SSL_ECH_STATUS_BACKEND = 4          # ECH backend: saw an ech_is_inner
 SSL_ECH_STATUS_FAILED = 0           # Some internal or protocol error
 SSL_ECH_STATUS_NOT_TRIED = -101     # ECH was not attempted
 
@@ -58,6 +90,11 @@ class OpenSSL4Wrapper:
         self._libssl = None
         self._libcrypto = None
         self._available = False
+        self._has_openssl_free = False
+        # SSL_CTX 复用缓存：{(ca_path, ciphers): ctx_ptr}
+        # 每连接新建 CTX 会重复加载 CA（数毫秒）且丢弃 TLS 1.3 session 缓存，
+        # ECH 上游在高并发下每次查询都要付这笔开销。
+        self._ctx_cache = {}
         self._load(dll_dir)
 
     @property
@@ -189,6 +226,72 @@ class OpenSSL4Wrapper:
         S.SSL_CTX_set_cipher_list.restype = ctypes.c_int
         S.SSL_CTX_set_cipher_list.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
+        # ── TLS 1.3 强制与椭圆曲线套件（2026-11 安全硬化新增）──
+        # 注意：SSL_CTX_set_min_proto_version / set1_groups_list / set1_sigalgs_list
+        # 在 OpenSSL 头文件里是**宏**（实际调用 SSL_CTX_ctrl），因此 DLL 里
+        # 往往没有这些符号。这里两条路都支持：有直接函数就用，没有就 ctrl。
+        self._has_min_proto = hasattr(S, "SSL_CTX_set_min_proto_version")
+        if self._has_min_proto:
+            S.SSL_CTX_set_min_proto_version.restype = ctypes.c_int
+            S.SSL_CTX_set_min_proto_version.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._has_max_proto = hasattr(S, "SSL_CTX_set_max_proto_version")
+        if self._has_max_proto:
+            S.SSL_CTX_set_max_proto_version.restype = ctypes.c_int
+            S.SSL_CTX_set_max_proto_version.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._has_groups = hasattr(S, "SSL_CTX_set1_groups_list")
+        if self._has_groups:
+            S.SSL_CTX_set1_groups_list.restype = ctypes.c_int
+            S.SSL_CTX_set1_groups_list.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self._has_sigalgs = hasattr(S, "SSL_CTX_set1_sigalgs_list")
+        if self._has_sigalgs:
+            S.SSL_CTX_set1_sigalgs_list.restype = ctypes.c_int
+            S.SSL_CTX_set1_sigalgs_list.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        # long SSL_CTX_ctrl(SSL_CTX *ctx, int cmd, long larg, void *parg)
+        # 宏的底层实现；SSL_CTRL_SET_MIN/MAX_PROTO_VERSION=123/124，
+        # SSL_CTRL_SET_GROUPS_LIST=92，SSL_CTRL_SET_SIGALGS_LIST=98
+        self._has_ctx_ctrl = hasattr(S, "SSL_CTX_ctrl")
+        if self._has_ctx_ctrl:
+            S.SSL_CTX_ctrl.restype = ctypes.c_long
+            S.SSL_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                       ctypes.c_long, ctypes.c_void_p]
+        # int SSL_CTX_set_alpn_protos(SSL_CTX *ctx, const unsigned char *protos, unsigned int len)
+        self._has_alpn = hasattr(S, "SSL_CTX_set_alpn_protos")
+        if self._has_alpn:
+            S.SSL_CTX_set_alpn_protos.restype = ctypes.c_int
+            S.SSL_CTX_set_alpn_protos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        # void SSL_get0_alpn_selected(const SSL *ssl, const unsigned char **data, unsigned int *len)
+        self._has_alpn_get = hasattr(S, "SSL_get0_alpn_selected")
+        if self._has_alpn_get:
+            S.SSL_get0_alpn_selected.restype = None
+            S.SSL_get0_alpn_selected.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_uint)]
+        # const char *SSL_get_version(const SSL *ssl)
+        self._has_get_version = hasattr(S, "SSL_get_version")
+        if self._has_get_version:
+            S.SSL_get_version.restype = ctypes.c_char_p
+            S.SSL_get_version.argtypes = [ctypes.c_void_p]
+        # long SSL_get_verify_result(const SSL *ssl)
+        self._has_verify_result = hasattr(S, "SSL_get_verify_result")
+        if self._has_verify_result:
+            S.SSL_get_verify_result.restype = ctypes.c_long
+            S.SSL_get_verify_result.argtypes = [ctypes.c_void_p]
+        # int SSL_set1_host(SSL *ssl, const char *hostname)
+        self._has_set1_host = hasattr(S, "SSL_set1_host")
+        if self._has_set1_host:
+            S.SSL_set1_host.restype = ctypes.c_int
+            S.SSL_set1_host.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        # int SSL_CTX_set_default_verify_paths(SSL_CTX *ctx)
+        self._has_default_paths = hasattr(S, "SSL_CTX_set_default_verify_paths")
+        if self._has_default_paths:
+            S.SSL_CTX_set_default_verify_paths.restype = ctypes.c_int
+            S.SSL_CTX_set_default_verify_paths.argtypes = [ctypes.c_void_p]
+        # long SSL_CTX_set_session_cache_mode(SSL_CTX *ctx, long mode)
+        self._has_session_mode = hasattr(S, "SSL_CTX_set_session_cache_mode")
+        if self._has_session_mode:
+            S.SSL_CTX_set_session_cache_mode.restype = ctypes.c_long
+            S.SSL_CTX_set_session_cache_mode.argtypes = [ctypes.c_void_p, ctypes.c_long]
+
         # ── SSL ──
         # SSL *SSL_new(SSL_CTX *ctx)
         S.SSL_new.restype = ctypes.c_void_p
@@ -248,14 +351,32 @@ class OpenSSL4Wrapper:
         else:
             logger.warning("OpenSSL 4.0 无 ECH API（SSL_set1_ech_config_list）")
 
-        # int SSL_get_ech_status(const SSL *ssl, int *status)
-        # 注意：这个函数可能不存在了或签名不同，先尝试
-        try:
-            S.SSL_get_ech_status.restype = ctypes.c_int
-            S.SSL_get_ech_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        # ECH 状态查询：OpenSSL 4.0 的正确 API 是
+        #   int SSL_ech_get1_status(SSL *s, char **inner_sni, char **outer_sni);
+        # 返回状态码。旧实现尝试的 SSL_get_ech_status 在 4.0 DLL 中并不导出
+        # （它是头文件宏），导致 _has_ech_status=False → 严格模式会拒绝一切
+        # ECH 连接（ECH 实际不可用）。这里改用真正导出的 API。
+        self._has_ech_status = False
+        if hasattr(S, "SSL_ech_get1_status"):
+            S.SSL_ech_get1_status.restype = ctypes.c_int
+            S.SSL_ech_get1_status.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_char_p)]
             self._has_ech_status = True
-        except AttributeError:
-            self._has_ech_status = False
+            # SSL_ech_get1_status 返回的 SNI 字符串由 OpenSSL strdup 分配，
+            # 需要 OPENSSL_free 释放（否则每条 ECH 连接泄漏两个小字符串）。
+            self._has_openssl_free = hasattr(C, "OPENSSL_free")
+            if self._has_openssl_free:
+                C.OPENSSL_free.restype = None
+                C.OPENSSL_free.argtypes = [ctypes.c_void_p]
+            logger.info("OpenSSL 4.0 ECH 状态 API 可用（SSL_ech_get1_status）")
+        elif hasattr(S, "SSL_get_ech_status"):
+            # 兼容导出旧名字的构建
+            S.SSL_get_ech_status.restype = ctypes.c_int
+            S.SSL_get_ech_status.argtypes = [ctypes.c_void_p,
+                                             ctypes.POINTER(ctypes.c_int)]
+            self._has_ech_status = True
 
         # ── BIO ──
         # BIO *BIO_new(const BIO_METHOD *type)
@@ -368,57 +489,184 @@ class OpenSSL4Wrapper:
             return buf.raw[:n]
         return b""
 
+    def _ctx_ctrl(self, ctx: int, cmd: int, larg: int = 0, parg=None) -> bool:
+        """SSL_CTX_ctrl 包装（宏型 API 的底层实现）"""
+        if not self._has_ctx_ctrl:
+            return False
+        try:
+            return self._libssl.SSL_CTX_ctrl(ctx, cmd, larg, parg) > 0
+        except Exception:
+            return False
+
+    def _set_proto_versions(self, ctx: int) -> bool:
+        """锁定 TLS 1.3（min=max=1.3）。返回是否两项都设置成功。"""
+        if self._has_min_proto:
+            ok_min = self._libssl.SSL_CTX_set_min_proto_version(
+                ctx, TLS1_3_VERSION) == 1
+        else:
+            ok_min = self._ctx_ctrl(ctx, 123, TLS1_3_VERSION, None)
+        if self._has_max_proto:
+            ok_max = self._libssl.SSL_CTX_set_max_proto_version(
+                ctx, TLS1_3_VERSION) == 1
+        else:
+            ok_max = self._ctx_ctrl(ctx, 124, TLS1_3_VERSION, None)
+        return bool(ok_min and ok_max)
+
+    def _set_groups(self, ctx: int, groups: str) -> bool:
+        """设置椭圆曲线群组列表（SSL_CTRL_SET_GROUPS_LIST=92）"""
+        buf = ctypes.create_string_buffer(groups.encode("ascii"))
+        if self._has_groups:
+            return self._libssl.SSL_CTX_set1_groups_list(ctx, buf) == 1
+        return self._ctx_ctrl(ctx, 92, 0, buf)
+
+    def _set_sigalgs(self, ctx: int, sigalgs: str) -> bool:
+        """设置签名算法列表（SSL_CTRL_SET_SIGALGS_LIST=98）"""
+        buf = ctypes.create_string_buffer(sigalgs.encode("ascii"))
+        if self._has_sigalgs:
+            return self._libssl.SSL_CTX_set1_sigalgs_list(ctx, buf) == 1
+        return self._ctx_ctrl(ctx, 98, 0, buf)
+
     def _create_ssl_ctx(self, ca_path: Optional[str] = None,
                         ciphers: Optional[str] = None) -> int:
-        """创建 SSL_CTX 并配置验证"""
+        """创建 SSL_CTX：**严格 TLS 1.3 + 椭圆曲线群组 + ALPN=h2**
+
+        2026-11 安全硬化（原实现的问题）：
+          1. 只靠 ``SSL_OP_NO_*`` 位禁旧版本——这些位在 OpenSSL 3/4 中对
+             TLS 1.3 无效且已废弃，必须用 ``SSL_CTX_set_min/max_proto_version``；
+          2. 没有设置密钥交换群组，OpenSSL 默认还包含 FFDHE（非椭圆）；
+          3. 没有设置签名算法，TLS 1.3 下应限定 RSA-PSS / ECDSA / EdDSA；
+          4. 没有设置 ALPN，服务器可能协商到 HTTP/1.1（项目策略明确禁止）；
+          5. ``ca_path`` 为空时只打 warning，不加载任何 CA——连接必然失败但
+             错误发生在握手期；现在改为**自动加载 certifi / 系统 CA，全部失败
+             就直接拒绝建连**（fail-closed，绝不在未配置信任锚时连接）。
+
+        SSL_CTX 按 ``(ca_path, ciphers)`` 缓存复用：主机名校验走 per-SSL 的
+        ``SSL_set1_host``，因此同一 CTX 可以安全服务多个上游域名。缓存释放
+        由 ``close()`` 统一完成（``destroy()`` 不再释放共享 CTX）。
+        """
+        cache_key = (ca_path or "", ciphers or "")
+        cached = self._ctx_cache.get(cache_key)
+        if cached:
+            return cached
+
         method = self._libssl.TLS_client_method()
         ctx = self._libssl.SSL_CTX_new(method)
         if not ctx:
             raise MemoryError("SSL_CTX_new 失败")
 
-        # 设置验证模式
-        self._libssl.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, None)
+        try:
+            # ── 1. 证书链验证（必须）──
+            self._libssl.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, None)
 
-        # 加载 CA 证书
-        if ca_path:
-            ca_bytes = ca_path.encode("utf-8")
-            ca_buf = ctypes.create_string_buffer(ca_bytes)
-            ret = self._libssl.SSL_CTX_load_verify_locations(ctx, ca_buf, None)
-            if ret != 1:
-                logger.warning("SSL_CTX_load_verify_locations 失败 (CA: %s)", ca_path)
-        else:
-            # 尝试加载默认路径
-            # 在 Windows 上没有默认 CA 路径，需要 certifi
-            logger.warning("未指定 CA 文件，证书验证可能失败")
+            loaded = False
+            if ca_path:
+                ca_buf = ctypes.create_string_buffer(ca_path.encode("utf-8"))
+                loaded = self._libssl.SSL_CTX_load_verify_locations(
+                    ctx, ca_buf, None) == 1
+                if not loaded:
+                    logger.error("SSL_CTX_load_verify_locations 失败: %s", ca_path)
+            else:
+                # 未显式配置 CA：优先 certifi（项目依赖），再用系统 CA 路径
+                try:
+                    import certifi
+                    ca_file = certifi.where()
+                    ca_buf = ctypes.create_string_buffer(ca_file.encode("utf-8"))
+                    loaded = self._libssl.SSL_CTX_load_verify_locations(
+                        ctx, ca_buf, None) == 1
+                    if loaded:
+                        logger.debug("上游 ECH 连接使用 certifi CA: %s", ca_file)
+                except Exception as e:
+                    logger.debug("加载 certifi CA 失败: %s", e)
+                if not loaded and self._has_default_paths:
+                    loaded = self._libssl.SSL_CTX_set_default_verify_paths(ctx) == 1
+                    if loaded:
+                        logger.debug("上游 ECH 连接使用系统默认 CA 路径")
 
-        # 强制 TLS 1.3 only：禁用 SSLv3 / TLSv1 / TLSv1.1 / TLSv1.2
-        no_mask = SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1 | SSL_OP_NO_TLSv1_2
-        self._libssl.SSL_CTX_set_options(ctx, no_mask)
+            if not loaded:
+                raise ConnectionError(
+                    "没有可用的可信 CA（tls.ca_path 为空且 certifi/系统 CA 均不可用）"
+                    "，拒绝建立未验证的 TLS 连接")
 
-        # 仅设置 TLS 1.3 密码套件（RFC 8446 标准套件）
-        tls13_ciphers = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
-        ciphers_bytes = tls13_ciphers.encode("utf-8")
-        ciphers_buf = ctypes.create_string_buffer(ciphers_bytes)
-        ret = self._libssl.SSL_CTX_set_ciphersuites(ctx, ciphers_buf)
-        if ret != 1:
-            logger.warning("SSL_CTX_set_ciphersuites 失败（TLS 1.3 密码套件）")
+            # ── 2. 锁死 TLS 1.3 ──
+            if self._set_proto_versions(ctx):
+                logger.debug("TLS 版本已锁定为 1.3（min=max）")
+            else:
+                logger.warning("无法设置 TLS 1.3 min/max 版本"
+                               "（握手后仍会硬校验版本）")
+            # 兼容旧版本：禁用 SSLv3/TLS1.0/1.1/1.2（对 TLS1.2 及以下有效）
+            no_mask = (SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1
+                       | SSL_OP_NO_TLSv1_2)
+            self._libssl.SSL_CTX_set_options(ctx, no_mask)
 
-        # 不再设置 TLS 1.2 及以下的密码套件（已禁用）
-        return ctx
+            # ── 3. TLS 1.3 密码套件（固定 AEAD 三件套）──
+            # 注意：tls.ciphers 配置是 TLS 1.2 风格的 OpenSSL 套件串，对
+            # TLS 1.3 的 ciphersuites 无效；这里始终用 RFC 8446 标准套件。
+            ciphers_buf = ctypes.create_string_buffer(TLS13_CIPHERS.encode("ascii"))
+            if self._libssl.SSL_CTX_set_ciphersuites(ctx, ciphers_buf) != 1:
+                raise ConnectionError("SSL_CTX_set_ciphersuites 失败（TLS 1.3 套件）")
+
+            # ── 4. 椭圆曲线群组（排除 FFDHE）──
+            if self._set_groups(ctx, TLS13_GROUPS):
+                logger.debug("TLS 1.3 群组: %s", TLS13_GROUPS)
+            elif self._set_groups(ctx, "X25519:P-256:P-384"):
+                logger.warning("X448/P-521 群组不可用，已退回 X25519:P-256:P-384")
+            else:
+                raise ConnectionError("无法设置椭圆曲线群组")
+
+            # ── 5. TLS 1.3 签名算法（RSA-PSS / ECDSA / EdDSA）──
+            if not self._set_sigalgs(ctx, TLS13_SIGALGS):
+                raise ConnectionError("无法设置 TLS 1.3 签名算法列表")
+
+            # ── 6. ALPN 只声明 h2（禁止 HTTP/1.1）──
+            if not self._has_alpn:
+                raise ConnectionError("OpenSSL 无 ALPN 支持，拒绝连接（无法禁用 HTTP/1.1）")
+            abuf = ctypes.create_string_buffer(ALPN_H2, len(ALPN_H2))
+            # 注意：该函数返回 0 表示成功（与其它 OpenSSL 函数相反）
+            if self._libssl.SSL_CTX_set_alpn_protos(ctx, abuf, len(ALPN_H2)) != 0:
+                raise ConnectionError("SSL_CTX_set_alpn_protos(h2) 失败")
+
+            # ── 7. 客户端 session 缓存（TLS 1.3 resumption，降低重连延迟）──
+            if self._has_session_mode:
+                self._libssl.SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT)
+
+            self._ctx_cache[cache_key] = ctx
+            return ctx
+        except Exception:
+            try:
+                self._libssl.SSL_CTX_free(ctx)
+            except Exception:
+                pass
+            raise
 
     def _new_ssl(self, ctx: int, server_hostname: str) -> int:
-        """创建 SSL 对象并设置 SNI"""
+        """创建 SSL 对象：设置 SNI + **证书主机名校验**（per-SSL）"""
         ssl = self._libssl.SSL_new(ctx)
         if not ssl:
             raise MemoryError("SSL_new 失败")
 
-        # 设置 SNI（OpenSSL 4.0 可能已移除，由 ECH 自动处理）
-        if self._has_sni_func:
+        try:
             name_bytes = server_hostname.encode("utf-8")
-            name_buf = ctypes.create_string_buffer(name_bytes)
-            self._libssl.SSL_set_tlsext_host_name(ssl, name_buf)
+            # SNI（OpenSSL 4.0 可能移除；ECH 的 public_name 也会设置）
+            if self._has_sni_func:
+                name_buf = ctypes.create_string_buffer(name_bytes)
+                self._libssl.SSL_set_tlsext_host_name(ssl, name_buf)
 
-        return ssl
+            # 证书主机名校验：SSL_CTX_set_verify 只验证链，不验证「证书是否
+            # 属于该主机名」。原实现漏了这一步 → 任何受信任 CA 签发的任意
+            # 域名证书都能冒充上游（中间人）。必须 per-SSL 设置。
+            if not self._has_set1_host:
+                raise ConnectionError("OpenSSL 无 SSL_set1_host，无法校验证书主机名")
+            host_buf = ctypes.create_string_buffer(name_bytes, len(name_bytes) + 1)
+            if self._libssl.SSL_set1_host(ssl, host_buf) != 1:
+                raise ConnectionError(
+                    "SSL_set1_host 失败（无法启用证书主机名校验）")
+            return ssl
+        except Exception:
+            try:
+                self._libssl.SSL_free(ssl)
+            except Exception:
+                pass
+            raise
 
     def _ssl_write_all(self, ssl: int, data: bytes):
         """SSL_write 全部数据"""
@@ -481,6 +729,78 @@ class OpenSSL4Wrapper:
                 logger.debug("TLS 握手错误 (err=%d): %s", err, err_str)
                 raise ConnectionError(f"TLS 握手失败 (err={err}: {err_str})")
 
+    def _verify_handshake(self, ssl: int, server_hostname: str,
+                          ech_config: bytes):
+        """握手后硬校验：TLS 1.3 / 证书链 / ALPN=h2 / ECH 状态（fail-closed）。
+
+        这是"严格 TLS 1.3 + 拒绝明文/HTTP1"策略的最后一道闸：即使前面的
+        CTX 配置被 OpenSSL 忽略（版本差异），这里也会拒绝不可接受的连接。
+        任何一项不满足都抛 ConnectionError，绝不降级回退。
+        """
+        # 1) 协议版本必须是 TLS 1.3
+        if not self._has_get_version:
+            raise ConnectionError("无法读取 TLS 版本（SSL_get_version 不可用）")
+        ver = self._libssl.SSL_get_version(ssl)
+        if ver != b"TLSv1.3":
+            raise ConnectionError(f"TLS 版本不是 1.3（实际 {ver!r}），拒绝连接")
+
+        # 2) 证书链验证结果
+        if not self._has_verify_result:
+            raise ConnectionError("无法读取证书验证结果")
+        vr = self._libssl.SSL_get_verify_result(ssl)
+        if vr != X509_V_OK:
+            raise ConnectionError(f"证书链验证失败 (X509_V_ERR={vr})")
+
+        # 3) ALPN 必须是 h2（HTTP/1.1 一律拒绝）
+        if not self._has_alpn_get:
+            raise ConnectionError("无法读取 ALPN 协商结果")
+        data = ctypes.c_void_p()
+        ln = ctypes.c_uint(0)
+        self._libssl.SSL_get0_alpn_selected(
+            ssl, ctypes.byref(data), ctypes.byref(ln))
+        # 注意：string_at 必须传整数地址（c_void_p.value），直接传 c_void_p
+        # 对象会被当成"指向 c_void_p 的指针"，读出野地址导致进程崩溃。
+        selected = (ctypes.string_at(data.value, ln.value)
+                    if data.value and ln.value else b"")
+        if selected != b"h2":
+            raise ConnectionError(
+                f"ALPN 协商结果不是 h2（{selected!r}），拒绝 HTTP/1.1 连接")
+
+        # 4) ECH 必须真正生效（SUCCESS / GREASE_ECH）；GREASE 与 NOT_TRIED
+        #    意味着外部 SNI 已明文发出，按严格策略一律拒绝。
+        if ech_config:
+            if not self._has_ech:
+                raise ConnectionError("OpenSSL 无 ECH API，拒绝连接")
+            if not self._has_ech_status:
+                raise ConnectionError("无法确认 ECH 状态（DLL 无 ECH 状态 API），"
+                                      "拒绝连接")
+            if hasattr(self._libssl, "SSL_ech_get1_status"):
+                # 注意：该实现的 NULL 参数会返回 0（FAILED），必须传真实
+                # char** 指针；get1 语义返回的是 strdup 的字符串，需释放。
+                inner = ctypes.c_char_p()
+                outer = ctypes.c_char_p()
+                st = self._libssl.SSL_ech_get1_status(
+                    ssl, ctypes.byref(inner), ctypes.byref(outer))
+                for p in (inner, outer):
+                    if p.value and getattr(self, "_has_openssl_free", False):
+                        try:
+                            self._libcrypto.OPENSSL_free(
+                                ctypes.cast(p, ctypes.c_void_p))
+                        except Exception:
+                            pass
+            else:
+                status = ctypes.c_int(-1)
+                if self._libssl.SSL_get_ech_status(
+                        ssl, ctypes.byref(status)) != 1:
+                    raise ConnectionError("SSL_get_ech_status 调用失败，拒绝连接")
+                st = status.value
+            if st in (SSL_ECH_STATUS_SUCCESS, SSL_ECH_STATUS_GREASE_ECH,
+                      SSL_ECH_STATUS_BACKEND):
+                return
+            raise ConnectionError(
+                f"ECH 未生效 (status={st})：SNI 已明文，拒绝连接"
+                f"（{server_hostname}）")
+
     # ── 公开接口：建立 ECH TLS 连接 ────────────────────────────────
 
     async def connect_ech(
@@ -532,11 +852,11 @@ class OpenSSL4Wrapper:
             writer.close()
             raise
 
-        # 3. 创建 SSL 对象（配置 SNI）
+        # 3. 创建 SSL 对象（配置 SNI + 证书主机名校验）
         try:
             ssl = self._new_ssl(ctx, server_hostname)
         except Exception as e:
-            self._libssl.SSL_CTX_free(ctx)
+            # ctx 是 _ctx_cache 里的共享对象，不能释放
             writer.close()
             raise
 
@@ -562,37 +882,37 @@ class OpenSSL4Wrapper:
         # 6. TLS 握手
         try:
             await self._handshake(ssl, reader, writer, bio_in, bio_out, timeout)
-        except Exception as e:
-            self._libssl.SSL_free(ssl)
-            self._libssl.SSL_CTX_free(ctx)
-            writer.close()
+        except Exception:
+            try:
+                self._libssl.SSL_free(ssl)
+            except Exception:
+                pass
+            # ctx 由 _ctx_cache 复用：这里若 SSL_CTX_free，缓存里会留下
+            # 已释放指针，下一条连接复用即野指针崩溃（实测 access violation）。
+            try:
+                writer.close()
+            except Exception:
+                pass
             raise
 
-        # 7. 验证 ECH 握手状态：确认服务器接受了 ECH
-        if ech_config and self._has_ech:
-            ech_status = ctypes.c_int(0)
-            ret = self._libssl.SSL_get_ech_status(ssl, ctypes.byref(ech_status))
-            if ret == 1:
-                status_val = ech_status.value
-                if status_val == SSL_ECH_STATUS_SUCCESS:
-                    logger.debug("ECH 握手成功: %s", server_hostname)
-                elif status_val == SSL_ECH_STATUS_GREASE_ECH:
-                    logger.debug("ECH GREASE 成功，服务器返回了 ECH: %s", server_hostname)
-                elif status_val == SSL_ECH_STATUS_GREASE:
-                    logger.debug("ECH GREASE 模式（仅客户端发送 GREASE）: %s", server_hostname)
-                elif status_val == SSL_ECH_STATUS_FAILED:
-                    raise ConnectionError(f"ECH 握手被服务器拒绝: {server_hostname}")
-                else:
-                    logger.warning("ECH 握手状态异常 (code=%d): %s", status_val, server_hostname)
-            else:
-                logger.warning("SSL_get_ech_status 调用失败: %s", server_hostname)
+        # 7. 握手后硬校验：TLS 1.3 / 证书链 / ALPN=h2 / ECH 真正生效
+        #    任何一项不满足都直接拒绝（fail-closed），不再"warning 后放行"。
+        try:
+            self._verify_handshake(ssl, server_hostname, ech_config)
+        except Exception:
+            try:
+                self._libssl.SSL_free(ssl)
+            except Exception:
+                pass
+            try:
+                writer.close()
+            except Exception:
+                pass
+            raise
 
-        # SSL 对象拥有 BIO 的所有权（SSL_free 会自动释放 BIO）
-        # 但我们需要释放 SSL_CTX
-        # 注意：SSL_free 不会释放 SSL_CTX
-        # SSL_CTX 可以在 SSL 对象释放后释放
-        # 但我们把 ctx 返回给调用方，让调用方在销毁 SSL 时一并销毁
-
+        # SSL 对象拥有 BIO 的所有权（SSL_free 会自动释放 BIO）。
+        # SSL_CTX 由 wrapper 的 _ctx_cache 统一持有并复用（见 close()），
+        # 调用方**不要**释放 ctx；destroy() 也已不再释放它。
         return reader, writer, ssl, ctx, bio_in, bio_out
 
     async def connect_tls(
@@ -630,10 +950,18 @@ class OpenSSL4Wrapper:
         self._libssl.SSL_set_connect_state(ssl)
         try:
             await self._handshake(ssl, reader, writer, bio_in, bio_out, timeout)
-        except Exception as e:
-            self._libssl.SSL_free(ssl)
-            self._libssl.SSL_CTX_free(ctx)
-            writer.close()
+            # 与 connect_ech 同一套硬校验（不含 ECH；仍强制 TLS1.3/ALPN=h2/主机名）
+            self._verify_handshake(ssl, server_hostname, b"")
+        except Exception:
+            try:
+                self._libssl.SSL_free(ssl)
+            except Exception:
+                pass
+            # ctx 是缓存共享对象，这里不能释放
+            try:
+                writer.close()
+            except Exception:
+                pass
             raise
         return reader, writer, ssl, ctx, bio_in, bio_out
 
@@ -641,35 +969,34 @@ class OpenSSL4Wrapper:
                        reader: asyncio.StreamReader,
                        writer: asyncio.StreamWriter,
                        timeout: float) -> bytes:
-        """从 ECH TLS 连接读取解密后的数据"""
-        buf = ctypes.create_string_buffer(65536)
-        n = self._libssl.SSL_read(ssl, buf, 65536)
-        if n > 0:
-            return buf.raw[:n]
-        if n == 0:
-            return b""
-
-        err = self._libssl.SSL_get_error(ssl, n)
-        if err == SSL_ERROR_WANT_READ:
-            # 需要更多网络数据
-            await self._flush_bio(bio_out, writer)
-            try:
-                data = await asyncio.wait_for(
-                    reader.read(65536), timeout=timeout
-                )
-            except asyncio.TimeoutError:
-                raise ConnectionError("SSL_read 超时")
-            if not data:
+        """从 ECH TLS 连接读取解密后的数据（循环重试，不递归）"""
+        while True:
+            buf = ctypes.create_string_buffer(65536)
+            n = self._libssl.SSL_read(ssl, buf, 65536)
+            if n > 0:
+                return buf.raw[:n]
+            if n == 0:
                 return b""
-            self._bio_write(bio_in, data)
-            # 重试
-            return await self.ech_read(ssl, bio_in, bio_out, reader, writer, timeout)
-        elif err == SSL_ERROR_WANT_WRITE:
-            await self._flush_bio(bio_out, writer)
-            return await self.ech_read(ssl, bio_in, bio_out, reader, writer, timeout)
-        elif err == SSL_ERROR_ZERO_RETURN:
-            return b""
-        else:
+
+            err = self._libssl.SSL_get_error(ssl, n)
+            if err == SSL_ERROR_WANT_READ:
+                # 需要更多网络数据
+                await self._flush_bio(bio_out, writer)
+                try:
+                    data = await asyncio.wait_for(
+                        reader.read(65536), timeout=timeout
+                    )
+                except asyncio.TimeoutError:
+                    raise ConnectionError("SSL_read 超时")
+                if not data:
+                    return b""
+                self._bio_write(bio_in, data)
+                continue
+            if err == SSL_ERROR_WANT_WRITE:
+                await self._flush_bio(bio_out, writer)
+                continue
+            if err == SSL_ERROR_ZERO_RETURN:
+                return b""
             raise ConnectionError(f"SSL_read 失败 (err={err})")
 
     async def ech_write(self, ssl: int, bio_out: int,
@@ -694,7 +1021,12 @@ class OpenSSL4Wrapper:
         await self._flush_bio(bio_out, writer)
 
     def destroy(self, ssl: int, ctx: int, writer: asyncio.StreamWriter):
-        """释放 ECH SSL 连接资源"""
+        """释放单条 ECH 连接资源（**不释放共享的 SSL_CTX**）。
+
+        ctx 现在由 ``_ctx_cache`` 按 (ca_path, ciphers) 复用；若在这里
+        SSL_CTX_free，后续复用同一 CTX 的连接会踩野指针。CTX 由 close() 统一
+        释放。参数 ctx 保留以兼容现有调用方。
+        """
         try:
             if ssl:
                 self._libssl.SSL_shutdown(ssl)
@@ -706,11 +1038,15 @@ class OpenSSL4Wrapper:
         except Exception:
             pass
         try:
-            if ctx:
-                self._libssl.SSL_CTX_free(ctx)
-        except Exception:
-            pass
-        try:
             writer.close()
         except Exception:
             pass
+
+    def close(self):
+        """释放所有缓存的 SSL_CTX（上游重建 / 进程退出时调用）"""
+        for ctx in list(self._ctx_cache.values()):
+            try:
+                self._libssl.SSL_CTX_free(ctx)
+            except Exception:
+                pass
+        self._ctx_cache.clear()

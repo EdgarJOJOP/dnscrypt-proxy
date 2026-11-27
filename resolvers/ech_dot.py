@@ -109,72 +109,12 @@ class ECHDoTResolver(BaseResolver):
                                 connect_ip=target if target != self.host else None,
                             )
                     except ConnectionError as e:
-                        err_msg = str(e)
-                        if "illegal parameter" in err_msg or "ECH" in err_msg:
-                            logger.warning("ECHDoT %s: ECH \u88ab\u670d\u52a1\u5668\u62d2\u7edd\uff0c"
-                                           "\u56de\u9000\u5230 Python SSL\uff08\u65e0 ECH\uff09", self.host)
-                            if self._ca_path:
-                                py_ctx = py_ssl.SSLContext(py_ssl.PROTOCOL_TLS_CLIENT)
-                                py_ctx.check_hostname = True
-                                py_ctx.verify_mode = py_ssl.CERT_REQUIRED
-                                try:
-                                    py_ctx.load_verify_locations(self._ca_path)
-                                except Exception as ca_e:
-                                    logger.warning("ECHDoT %s: \u52a0\u8f7d\u81ea\u5b9a\u4e49 CA \u5931\u8d25: %s\uff0c"
-                                                   "\u4f7f\u7528\u7cfb\u7edf\u9ed8\u8ba4 CA", self.host, ca_e)
-                                    py_ctx = py_ssl.create_default_context()
-                            else:
-                                py_ctx = py_ssl.create_default_context()
-                            py_ctx.minimum_version = py_ssl.TLSVersion.TLSv1_3
-                            py_ctx.maximum_version = py_ssl.TLSVersion.TLSv1_3
-                            py_ctx.set_ciphers(
-                                "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
-                                "TLS_CHACHA20_POLY1305_SHA256"
-                            )
-                            target_ip = target if target != self.host else None
-                            fallback_ip = target_ip or self.host
-                            try:
-                                reader, writer = await asyncio.wait_for(
-                                    asyncio.open_connection(
-                                        fallback_ip, self.port,
-                                        ssl=py_ctx,
-                                        server_hostname=self.host,
-                                    ),
-                                    timeout=self.timeout,
-                                )
-                            except OSError as conn_e:
-                                logger.debug("ECHDoT %s: Python SSL \u8fde\u63a5\u5931\u8d25: %s",
-                                             self.host, conn_e)
-                                raise ConnectionError(str(conn_e))
-                            msg_len = len(query_bytes)
-                            query_frame = msg_len.to_bytes(2, "big") + query_bytes
-                            writer.write(query_frame)
-                            await writer.drain()
-                            try:
-                                raw_len = await asyncio.wait_for(
-                                    reader.readexactly(2), timeout=self.timeout
-                                )
-                            except (asyncio.IncompleteReadError, asyncio.TimeoutError) as re_e:
-                                logger.debug("ECHDoT %s: Python SSL \u8bfb\u53d6\u957f\u5ea6\u524d\u7f00\u5931\u8d25: %s",
-                                             self.host, re_e)
-                                raise ConnectionError(str(re_e))
-                            resp_len = int.from_bytes(raw_len, "big")
-                            if resp_len <= 0 or resp_len > 65535:
-                                logger.debug("ECHDoT %s: Python SSL \u65e0\u6548\u54cd\u5e94\u957f\u5ea6 %d",
-                                             self.host, resp_len)
-                                raise ConnectionError(f"\u65e0\u6548\u54cd\u5e94\u957f\u5ea6: {resp_len}")
-                            try:
-                                response_data = await asyncio.wait_for(
-                                    reader.readexactly(resp_len), timeout=self.timeout
-                                )
-                            except (asyncio.IncompleteReadError, asyncio.TimeoutError) as re_e:
-                                logger.debug("ECHDoT %s: Python SSL \u8bfb\u53d6 DNS \u54cd\u5e94\u5931\u8d25: %s",
-                                             self.host, re_e)
-                                raise ConnectionError(str(re_e))
-                            logger.info("ECHDoT %s:%d \u67e5\u8be2\u6210\u529f (Python SSL)", self.host, self.port)
-                            return response_data[:resp_len]
-                        else:
-                            raise
+                        # ECH 严格模式：不降级。旧实现会回退到"Python SSL
+                        # 无 ECH"，等于把 SNI 明文发出去，与 ECH 的目的和
+                        # 项目"严格 TLS1.3 + ECH fail-closed"策略冲突。
+                        logger.warning("ECHDoT %s: ECH 连接失败，按严格策略拒绝"
+                                       "（不降级到无 ECH）: %s", self.host, e)
+                        raise
 
 
                 except asyncio.TimeoutError as e:

@@ -170,6 +170,12 @@ class _TlsConnectionPool:
             ),
             timeout=self._connect_timeout,
         )
+        # 禁用 Nagle（DoT 小包立即发送，避免 Linux delay-ACK 拖慢 40ms）
+        try:
+            from dns_utils import enable_tcp_nodelay
+            enable_tcp_nodelay(writer)
+        except Exception:
+            pass
         conn = _TlsConnection(reader, writer, target)
         async with self._lock:
             self._total_conns += 1

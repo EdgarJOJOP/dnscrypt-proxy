@@ -93,6 +93,10 @@ class RequestLogger:
     TRIM_KEEP_RATIO = 0.6
     # 最小检查间隔（秒），避免频繁 stat
     MIN_CHECK_INTERVAL = 30
+    # 时间戳按「整秒」缓存：(格式化字符串, 该秒的 time.time())
+    # time.strftime 是 C 调用 + 本地时区换算，实测 ~2µs/次；log() 在每条
+    # DNS 查询的响应链路上，同一秒内上千条日志复用同一字符串即可。
+    _TS_CACHE: tuple = ("", 0.0)
 
     def __init__(
         self,
@@ -161,8 +165,15 @@ class RequestLogger:
         if not self.enabled:
             return
 
+        # 时间戳按整秒缓存：同一秒内所有日志复用同一个格式化结果。
+        now = time.time()
+        ts, ts_at = RequestLogger._TS_CACHE
+        if int(now) != int(ts_at):
+            ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now))
+            RequestLogger._TS_CACHE = (ts, now)
+
         entry = {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "timestamp": ts,
             "client_ip": client_ip,
             "domain": domain,
             "qtype": qtype,
@@ -185,7 +196,13 @@ class RequestLogger:
             await self.flush()
 
     async def flush(self):
-        """将缓冲区日志写入文件并清空缓冲区"""
+        """将缓冲区日志写入文件并清空缓冲区
+
+        2026-11：写盘移到**日志专属线程池**（run_log_io）。旧实现在事件循环
+        线程里同步 open+write：每 500 条（buffer_size）就阻塞一次，json.dumps
+        500 次 + 磁盘写实测 1-5ms，期间所有 DNS 查询都被卡住（这正是「明明
+        上游很快、客户端却周期性地多等几毫秒」的一个来源）。
+        """
         if not self._buffer:
             return
 
@@ -193,20 +210,22 @@ class RequestLogger:
             if not self._buffer:
                 return
 
-            # 取出缓冲数据但**先不清空**：写盘失败时保留，下一次 flush 重试。
-            # 旧实现先 clear 再写，磁盘满/权限错误/路径被占用时整批日志静默丢失。
+            # 取出快照但**先不清空**：写盘失败时保留缓冲，下一次 flush 重试
+            # （磁盘满/权限错误/路径被占用时不会整批静默丢失）。
             entries = list(self._buffer)
             filepath = self.log_dir / self.log_file
             try:
-                with open(filepath, "a", encoding="utf-8") as f:
-                    for entry in entries:
-                        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                await run_log_io(self._write_entries_sync, entries, filepath)
             except Exception as e:
                 system_logger.error("写入日志文件失败（保留缓冲重试）: %s", e)
                 return
 
-            # 写盘成功才清空（同步写期间没有 await，缓冲区不会变）
-            self._buffer.clear()
+            # 写盘成功：只移除**本次快照**的条数。写盘期间 log() 可能继续
+            # append（有 await 了，不再假设缓冲区不变），不能直接 clear()。
+            drop = len(entries)
+            buf = self._buffer
+            for _ in range(min(drop, len(buf))):
+                buf.popleft()
             self._total_logged += len(entries)
 
             # 写入后检查文件大小（非每次检查，有最小间隔）
@@ -214,6 +233,13 @@ class RequestLogger:
             if now - self._last_size_check >= self.MIN_CHECK_INTERVAL:
                 self._last_size_check = now
                 await self._maybe_trim_file(filepath)
+
+    @staticmethod
+    def _write_entries_sync(entries, filepath):
+        """同步写盘（在日志专属线程池里执行）"""
+        with open(filepath, "a", encoding="utf-8") as f:
+            for entry in entries:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     async def _maybe_trim_file(self, filepath: Path):
         """

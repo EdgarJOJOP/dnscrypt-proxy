@@ -70,10 +70,13 @@ class ECHConfigFetcher:
 
     def __init__(self, config_str: str, upstream_hostname: str,
                  bootstrap_resolve_fn: Optional[Callable[[str], Awaitable[List[str]]]] = None,
-                 fallback_udp_servers: Optional[List[str]] = None):
+                 fallback_udp_servers: Optional[List[str]] = None,
+                 ca_path: Optional[str] = None):
         self._config_str = (config_str or "").strip()
         self._upstream_hostname = upstream_hostname
         self._bootstrap_resolve = bootstrap_resolve_fn  # 用于解析 DoH 端点 IP
+        # 自定义 CA（tls.ca_path）；为空时用 certifi / 系统 CA
+        self._ca_path = (ca_path or "").strip()
         # UDP fallback DNS 服务器（当 DoH 连接不可达时，改用 UDP 查询 HTTPS 记录）
         self._fallback_udp = [s for s in (fallback_udp_servers or []) if s.strip()]
 
@@ -146,15 +149,20 @@ class ECHConfigFetcher:
         return False
 
     async def get_config(self) -> Optional[bytes]:
-        """
-        获取 ECHConfigList bytes。
-        优先返回缓存的 ECHConfigList，必要时触发后台查询/刷新。
-        - 缓存有效 → 直接返回
-        - 缓存需刷新（>80% TTL）→ 返回旧值，后台刷新
-        - 缓存过期但 <4h → 返回旧值，后台刷新
-        - 无缓存或 >4h → 等待查询完成
+        """获取 ECHConfigList bytes（TTL 缓存 + single-flight 刷新）。
 
-        注意：网络 I/O 在锁外执行，避免阻塞其他并发 get_config() 调用。
+        2026-11 修复：旧实现在这里**无条件调用 _do_query()**，后面精心写的
+        TTL 判断（need_query / can_return_stale / rec.config）全成了不可达的
+        死代码。后果是 ECH 模式下**每一条 DNS 查询都额外发一次 HTTPS 记录
+        查询**（多一次 DoH 往返 + TLS 握手），吞吐直接砍半以上，且完全没有
+        遵守 TTL。
+
+        现在的语义：
+          - static 模式：直接返回；
+          - 缓存有效且未到刷新点：直接返回（0 网络）；
+          - 缓存有效但到达刷新阈值：返回旧值 + 后台刷新；
+          - 无缓存 / 已 stale：同步查询，多个并发调用共享同一个刷新任务
+            （single-flight），失败则退回旧缓存。
         """
         if self._mode == "static":
             return self._record.config if self._record else None
@@ -162,31 +170,26 @@ class ECHConfigFetcher:
         if self._mode != "dns_query":
             return None
 
-        # 锁内快速检查缓存状态（无 I/O）
-        # Network I/O with lock released
-        result = await self._do_query()
-        async with self._lock:
-            if result:
-                self._ech_config = result
-                self._has_valid_config = True
-            return result or getattr(self, "_ech_config", None)
-            now = time.time()
-            need_query = rec is None or rec.is_stale
-            can_return_stale = rec is not None and rec.should_refresh and not rec.is_stale
+        rec = self._record
+        if rec is not None and not rec.is_stale:
+            if rec.should_refresh:
+                self._ensure_refresh()
+            return rec.config
 
-        if need_query:
-            # 网络 I/O 在锁外执行，不阻塞其他并发请求
-            logger.debug("ECH 缓存%s，开始查询 %s",
-                         "为空" if rec is None else " stale (>4h)", self._query_hostname)
-            result = await self._do_query()
+        task = self._refresh_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._do_query())
+            self._refresh_task = task
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            result = None
+        if result:
             return result
-        elif can_return_stale:
-            # 缓存过期但 <4h：先返回旧值，后台刷新
-            self._ensure_refresh()
-            return rec.config
-        else:
-            # 缓存有效且不需要刷新
-            return rec.config
+        rec = self._record
+        return rec.config if rec is not None else None
 
     async def force_refresh(self) -> Optional[bytes]:
         """强制刷新（忽略缓存）"""
@@ -311,14 +314,12 @@ class ECHConfigFetcher:
                 return result
             # 根据查询状态决定下一步
             if status == "no_ech":
-                # DoH 连接成功但 HTTPS 记录无 ECH 参数 → 尝试 UDP fallback
-                logger.info("ECH 查询: DoH %s 已响应但无 ECH 参数，尝试 UDP fallback",
-                            dns_server)
-                udp_result = await self._query_udp_fallback(hostname)
-                if udp_result is not None:
-                    return udp_result
-                logger.debug("ECH 查询: UDP fallback 也未返回 ECH 参数，"
-                             "%s 可能未发布 ECH 配置", hostname)
+                # DoH 连接成功但 HTTPS 记录无 ECH 参数：该上游没有发布 ECH
+                # 配置。**不再回退明文 UDP**——通过明文 DNS 拿到的
+                # ECHConfigList 可被中间人任意替换，等于让 ECH 失效；用户
+                # 也明确要求拒绝任何明文访问。
+                logger.info("ECH 查询: DoH %s 已响应但无 ECH 参数"
+                            "（%s 未发布 ECH；不回退明文 UDP）", dns_server, hostname)
                 return None
             else:
                 # DoH 连接失败 → 跳过 UDP fallback（用户配置了仅加密 DNS）
@@ -387,85 +388,12 @@ class ECHConfigFetcher:
         for ip in ips:
             try:
                 t0 = time.time()
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = True
-                ctx.verify_mode = ssl.CERT_REQUIRED
-                # 公共 DoH 解析器（如 dns.alidns.com）可能不支持 TLS 1.3，
-                # 此处使用默认 TLS 版本协商（TLS 1.2-1.3）
-
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(ip, ep_port, ssl=ctx,
-                                            server_hostname=ep_hostname),
-                    timeout=5.0,
-                )
-
-                # RFC 8484 Section 5.1: MUST include Accept: application/dns-message
-                http_host = ep_hostname if ep_port == 443 else f"{ep_hostname}:{ep_port}"
-                request = (
-                    f"POST {path} HTTP/1.1\r\n"
-                    f"Host: {http_host}\r\n"
-                    f"Content-Type: application/dns-message\r\n"
-                    f"Accept: application/dns-message\r\n"
-                    f"Content-Length: {len(qbytes)}\r\n"
-                    f"Connection: close\r\n"
-                    f"\r\n"
-                ).encode("ascii") + qbytes
-
-                writer.write(request)
-                await writer.drain()
-
-                raw_response = b""
-                while True:
-                    chunk = await asyncio.wait_for(
-                        reader.read(65536), timeout=5.0
-                    )
-                    if not chunk:
-                        break
-                    raw_response += chunk
-
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-
-                # 解析 HTTP 响应
-                if not raw_response:
-                    elapsed = time.time() - t0
-                    logger.warning("DoH %s (IP=%s) 空响应 (%.0fms)",
-                                 ep_hostname, ip, elapsed * 1000)
-                    continue
-
-                # 检查 HTTP 状态码
-                status_line = raw_response.split(b"\r\n")[0]
-                if b"200" not in status_line:
-                    elapsed = time.time() - t0
-                    logger.warning("DoH %s (IP=%s) HTTP 非 200: %s (%.0fms)",
-                                 ep_hostname, ip, status_line.decode(errors="replace"), elapsed * 1000)
-                    continue
-
-                # 检查 Content-Type
-                headers_end = raw_response.find(b"\r\n\r\n")
-                if headers_end < 0:
-                    logger.warning("DoH %s (IP=%s) 响应无 HTTP 头分隔符", ep_hostname, ip)
-                    continue
-                header_part = raw_response[:headers_end]
-                ct_valid = any(
-                    line.lower().startswith(b"content-type:") and b"application/dns-message" in line
-                    for line in header_part.split(b"\r\n")
-                )
-                if not ct_valid:
-                    ct_line = "".join(
-                        l.decode(errors="replace") for l in header_part.split(b"\r\n")
-                        if l.lower().startswith(b"content-type:")
-                    )
-                    logger.debug("DoH %s Content-Type 非 dns-message: %s",
-                                 ep_hostname, ct_line or "无")
-
-                # 提取 body
-                _, _, body = raw_response.partition(b"\r\n\r\n")
-                if not body:
-                    logger.warning("DoH %s (IP=%s) HTTP 200 但 body 为空", ep_hostname, ip)
+                # TLS 1.3-only + ALPN h2 + 证书校验；HTTP/1.1 一律拒绝。
+                # 旧实现是 asyncio.open_connection + 手写 "POST ... HTTP/1.1"，
+                # 与项目"严格 TLS1.3 / 禁用 HTTP1"策略冲突。
+                body = await self._doh_h2_post(ep_hostname, ip, ep_port, path, qbytes)
+                if body is None:
+                    logger.debug("DoH %s (IP=%s) HTTP/2 查询失败或非 200", ep_hostname, ip)
                     continue
 
                 # 解析 DNS 响应
@@ -510,6 +438,56 @@ class ECHConfigFetcher:
 
         logger.warning("DoH %s 全部 IP 尝试失败", ep_hostname)
         return (None, "conn_failed")
+
+    async def _doh_h2_post(self, hostname: str, ip: str, port: int,
+                           path: str, qbytes: bytes) -> Optional[bytes]:
+        """通过 HTTP/2 + TLS 1.3（含证书主机名校验）提交一次 DoH POST。
+
+        用 httpx 的 http2 客户端 + ``sni_hostname`` 扩展实现「直连 bootstrap
+        IP、按域名校验证书」；ALPN 由 httpcore 协商，响应不是 HTTP/2 一律
+        丢弃（项目策略禁止 HTTP/1.1）。返回 DNS 响应体，失败返回 None。
+        """
+        import httpx
+
+        ctx = ssl.create_default_context()
+        if self._ca_path:
+            try:
+                ctx.load_verify_locations(self._ca_path)
+            except Exception as e:
+                logger.warning("ECH 查询: 加载自定义 CA 失败 (%s)，使用系统 CA", e)
+        try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        except Exception:
+            logger.warning("当前 Python/OpenSSL 不支持 TLS 1.3 限版")
+
+        host_for_url = "[%s]" % ip if ":" in ip else ip
+        url = "https://%s:%d%s" % (host_for_url, port, path)
+        try:
+            async with httpx.AsyncClient(http2=True, verify=ctx,
+                                         timeout=5.0,
+                                         trust_env=False) as client:
+                resp = await client.post(
+                    url, content=qbytes,
+                    headers={"content-type": "application/dns-message",
+                             "accept": "application/dns-message"},
+                    extensions={"sni_hostname": hostname},
+                )
+        except Exception as e:
+            logger.debug("DoH %s (IP=%s) HTTP/2 请求失败: %s", hostname, ip, e)
+            return None
+
+        if getattr(resp, "http_version", "") != "HTTP/2":
+            logger.warning("DoH %s (IP=%s) 协商到的协议为 %s（只允许 HTTP/2），丢弃",
+                           hostname, ip, getattr(resp, "http_version", "?"))
+            return None
+        if resp.status_code != 200:
+            logger.warning("DoH %s (IP=%s) HTTP %d", hostname, ip, resp.status_code)
+            return None
+        if not resp.content:
+            logger.warning("DoH %s (IP=%s) HTTP 200 但 body 为空", hostname, ip)
+            return None
+        return resp.content
 
     async def _query_via_udp(self, hostname: str, udp_server: str
                              ) -> Optional[tuple]:

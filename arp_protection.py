@@ -1,4 +1,4 @@
-﻿"""
+"""
 ARP 防护模块
 - 自动探测网关 IPv4 地址和 MAC 地址（支持 Windows / Linux）
 - 支持手动配置网关 IP/MAC（配置中指定后跳过自动探测）
@@ -15,6 +15,7 @@ import asyncio
 import socket
 import logging
 import random
+import secrets
 from typing import Optional, Tuple
 
 from task_pool import TaskLevel, run_blocking
@@ -2996,7 +2997,9 @@ class ARPProtection:
         if attacker_mac:
             # 随机 MAC 反制：生成 02:xx:xx:xx:xx:xx 范围本地管理单播 MAC
             # 每次反制使用不同随机 MAC，比固定交替 MAC 更难被攻击者识别和防御
-            _suffix = random.randint(1, 0xFFFFFF)
+            # 真随机（操作系统 CSPRNG）：反制 MAC 的后缀不可被攻击者预测，
+            # 否则对方可以提前把我们的反制 MAC 加入白名单/规避。
+            _suffix = 1 + secrets.randbelow(0xFFFFFF)
             poison_mac = f"02:00:00:{_suffix >> 16:02X}:{(_suffix >> 8) & 0xFF:02X}:{_suffix & 0xFF:02X}"
             # 记录反制MAC到追踪集合，用于嗅探器精确防环路
             self._counterstrike_sent_macs.add(self._mac_normalize(poison_mac))

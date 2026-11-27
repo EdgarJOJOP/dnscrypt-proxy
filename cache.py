@@ -14,6 +14,7 @@ import copy
 import gc
 import heapq
 import logging
+import secrets
 from typing import Optional, Tuple, Dict, Any, List
 from collections import OrderedDict
 from functools import lru_cache
@@ -23,6 +24,8 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 import dns.rrset
+
+from dns_utils import reorder_answer_aaaa_first
 
 logger = logging.getLogger("dns-proxy.cache")
 
@@ -134,6 +137,40 @@ def _clamp_response_ttl(response: dns.message.Message, cap: int) -> None:
                 continue
 
 
+def _clone_rrset_ttl(rrset, ttl: int):
+    """克隆一个 RRset 并只改写 TTL（rdata 对象直接共享）。
+
+    为什么可以共享 rdata：dnspython 把 TTL 存在 **RRset（Rdataset）级**字段
+    ``ttl`` 上，rdata 自身不携带 TTL，且 rdata 对象按设计不可变
+    （``dns.immutable``）。所以「同一批 rdata + 不同 TTL」的多个 RRset 实例
+    完全合法，序列化结果与逐条复制 rdata 再 ``add(ttl=...)`` **逐字节一致**。
+
+    为什么不用 ``copy.copy(rrset)``：RRset/Rdataset 定义了
+    ``__getstate__``/``__setstate__``，copy.copy 会走 ``_reconstruct``
+    （新建对象 + 逐项 setstate），而且 Rdtype 等 enum 字段的 setattr 在
+    ``_immutable_ctx`` 下有额外开销；实测比下面的直接构造慢 3-4 倍。
+
+    ``items`` 是 ``{rdata: None}`` 的有序字典，``dict(...)`` 在 C 层复制，
+    比逐条 ``copy.copy(rdata) + add()`` 快约一个数量级（缓存命中热路径）。
+    """
+    try:
+        if type(rrset) is dns.rrset.RRset:
+            new = dns.rrset.RRset(rrset.name, rrset.rdclass, rrset.rdtype,
+                                  rrset.covers)
+            new.ttl = ttl
+            new.items = dict(rrset.items)
+            return new
+    except Exception:
+        pass
+    # 兜底：未知的 RRset 子类（未来 dnspython 变更）走通用浅拷贝
+    try:
+        new = copy.copy(rrset)
+        new.ttl = ttl
+        return new
+    except Exception:
+        return rrset
+
+
 class CacheEntry:
     """缓存条目 — Wire-First 双轨存储
 
@@ -143,7 +180,7 @@ class CacheEntry:
     """
 
     __slots__ = ("_wire", "_response_msg", "ttl", "created_at", "epoch",
-                 "_hit_count", "_seq", "blocked")
+                 "_hit_count", "_seq", "blocked", "_ttl_wire", "_ttl_wire_ttl")
 
     def __init__(self, response: dns.message.Message, ttl: int, epoch: int = 0,
                  blocked: bool = False):
@@ -161,6 +198,10 @@ class CacheEntry:
         # 依据该标记精确删除旧拦截条目，而不是靠猜应答内容（真实 NXDOMAIN、
         # 以及用户自定义 hosts 映射到 0.0.0.0 的条目长得完全一样）。
         self.blocked: bool = bool(blocked)
+        # 「按剩余 TTL 序列化好的 wire」秒级缓存：同一秒内的所有命中复用同一份
+        # bytes（TTL 相同），跨秒后重新生成。见 get_cached_wire()。
+        self._ttl_wire: Optional[bytes] = None
+        self._ttl_wire_ttl: int = -1
 
     @property
     def response_msg(self) -> dns.message.Message:
@@ -193,11 +234,17 @@ class CacheEntry:
         return (now - self.created_at) >= self.ttl
 
     def get_adjusted_response(self) -> dns.message.Message:
-        """
-        获取已调整 TTL 的响应（浅拷贝 + TTL 覆写，避免 from_wire 全量反序列化）。
+        """获取已调整 TTL 的响应（浅拷贝 + TTL 覆写，避免 from_wire 全量反序列化）。
+
         通过 self.response_msg property 获取 Message（必要时从 wire 惰性水合）。
 
-        ★ 修复 P3: 剩余 TTL >= 95% 原始 TTL 时走轻量路径，跳过逐段深拷贝
+        2026-11 性能重写：旧实现有两条几乎相同的路径（剩余 TTL >= 95% 的
+        "轻量"路径与"完整深拷贝"路径），**两条都在逐条 copy.copy(rdata) +
+        rrset.add(ttl=...)** 重建每个 RRset——一条 4 记录应答每次命中要复制
+        12+ 个对象，实测占 plain 服务端单次缓存命中耗时的约 40%。
+        现在统一走 `_clone_rrset_ttl`：只新建 RRset 壳并写 ttl，rdata 共享
+        （不可变），序列化结果与旧实现逐字节一致（见 test_verify_optimizations.py
+        的 byte-equal 用例）。
         """
         elapsed = time.time() - self.created_at
         remaining = max(1, int(self.ttl - elapsed))
@@ -208,85 +255,51 @@ class CacheEntry:
         # ⚠ dnspython 的 Message 把四个 section 存在 `msg.sections` 里，
         # answer / authority / additional 都是映射到 sections 的 property；
         # copy.copy() 只做浅拷贝 → sections 与外层列表都和源对象共享。
-        # 一旦下面写 `response.answer = ...` / `response.authority = []`，
-        # 改动会**穿透到缓存条目本身**（实测：条目 authority 在第一次 get
-        # 之后永久变空，多协程并发 get 还会互相踩 TTL/顺序）。
-        # 这里必须把 sections 复制成独立列表。
+        # 一旦写 `response.answer = ...`，改动会**穿透到缓存条目本身**
+        # （实测：条目 authority 在第一次 get 之后永久变空，多协程并发 get
+        # 还会互相踩 TTL/顺序）。必须把 sections 复制成独立列表。
+        # sections[0] 是 question，序列化不写 TTL，保持原样（只复制列表）。
         response = copy.copy(msg)
-        response.sections = [list(section) for section in msg.sections]
-
-        # ★ P3: 剩余 TTL >= 95% 时走轻量路径（仍修改所有 answer，仅跳过 authority/additional 深拷贝）
-        if remaining >= self.ttl * 0.95:
-            response.answer = list(msg.answer)
-            # 修改所有 answer 的 TTL（不依赖 rrset 顺序）
-            new_answer = []
-            for rrset in response.answer:
-                new_rrset = dns.rrset.RRset(
-                    rrset.name, rrset.rdclass, rrset.rdtype,
-                    rrset.covers,
-                )
-                for rd in rrset:
-                    new_rd = copy.copy(rd)
-                    new_rrset.add(new_rd, ttl=remaining)
-                new_answer.append(new_rrset)
-            response.answer = new_answer
-            # authority 和 additional 直接用原引用（它们的 TTL 不影响答案）
-            response.authority = []
-            for rrset in msg.authority:
-                new_rrset = copy.copy(rrset)
-                new_rrset.ttl = remaining
-                response.authority.append(new_rrset)
-            response.additional = []
-            for rrset in msg.additional:
-                new_rrset = copy.copy(rrset)
-                new_rrset.ttl = remaining
-                response.additional.append(new_rrset)
-            return response
-
-        # ===== 完整深拷贝路径（TTL 偏差 > 5%） =====
-        # response 已在函数开头复制（含独立的 sections），这里直接复用
-        response.answer = list(msg.answer)
-        # 为每个 RRset 创建新实例以安全修改 TTL
-        new_answer = []
-        for rrset in response.answer:
-            new_rrset = dns.rrset.RRset(
-                rrset.name, rrset.rdclass, rrset.rdtype,
-                rrset.covers,
-            )
-            for rd in rrset:
-                new_rd = copy.copy(rd)
-                new_rrset.add(new_rd, ttl=remaining)
-            new_answer.append(new_rrset)
-        response.answer = new_answer
-
-        # 同样处理 authority 和 additional 段
-        response.authority = list(msg.authority)
-        new_auth = []
-        for rrset in response.authority:
-            new_rrset = dns.rrset.RRset(
-                rrset.name, rrset.rdclass, rrset.rdtype,
-                rrset.covers,
-            )
-            for rd in rrset:
-                new_rd = copy.copy(rd)
-                new_rrset.add(new_rd, ttl=remaining)
-            new_auth.append(new_rrset)
-        response.authority = new_auth
-
-        response.additional = list(msg.additional)
-        new_add = []
-        for rrset in response.additional:
-            new_rrset = dns.rrset.RRset(
-                rrset.name, rrset.rdclass, rrset.rdtype,
-                rrset.covers,
-            )
-            for rd in rrset:
-                new_rd = copy.copy(rd)
-                new_rrset.add(new_rd, ttl=remaining)
-            new_add.append(new_rrset)
-        response.additional = new_add
+        response.sections = [
+            list(msg.sections[0]),
+            [_clone_rrset_ttl(rrset, remaining) for rrset in msg.sections[1]],
+            [_clone_rrset_ttl(rrset, remaining) for rrset in msg.sections[2]],
+            [_clone_rrset_ttl(rrset, remaining) for rrset in msg.sections[3]],
+        ]
 
         return response
+
+    def get_cached_wire(self) -> bytes:
+        """返回「已按当前剩余 TTL 序列化好的」响应 wire（命中秒级缓存则零序列化）。
+
+        为什么值得单独做：缓存命中是本地 DNS 的主要路径。旧流程是
+        ``get() → 克隆 Message（~40µs）→ 前端 to_wire()（~100µs）``，一条
+        普通 A 应答每次命中要花 ~140µs 纯 CPU。而同一秒内的所有命中，
+        剩余 TTL 完全相同、序列化结果也完全相同——只要把上一秒生成的 wire
+        按 ``剩余TTL`` 缓存下来，同秒内只剩一次 dict 比较（~0.2µs）。
+
+        并发安全：本方法是**同步**函数且不含 await，事件循环内不会被其它协程
+        穿插；同一 entry 的 ``_ttl_wire`` 赋值是原子替换（bytes 不可变，读者
+        拿到的要么是旧值要么是新值，都是完整对象）。
+
+        语义与 ``get_adjusted_response().to_wire()`` 完全一致（同样做
+        AAAA 优先排序、同样按 remaining 改写 TTL）；跨秒时 remaining 变化，
+        自动重新生成。
+        """
+        now = time.time()
+        remaining = max(1, int(self.ttl - (now - self.created_at)))
+        cached = self._ttl_wire
+        if cached is not None and self._ttl_wire_ttl == remaining:
+            return cached
+        msg = self.get_adjusted_response()
+        try:
+            reorder_answer_aaaa_first(msg)
+        except Exception:
+            pass
+        wire = msg.to_wire()
+        self._ttl_wire = wire
+        self._ttl_wire_ttl = remaining
+        return wire
 
 
 class DNSCache:
@@ -314,8 +327,9 @@ class DNSCache:
         # 语义：**只有上游 TTL > 该阈值**的记录才把不足 min_ttl 的寿命抬到
         #   min_ttl；TTL <= 阈值（默认 5 秒）的极短记录完全尊重权威原值
         #   （这类记录通常是 DDNS/健康检查/动态调度，变化极快）。
-        # ⚠ 抬升本身是非标准扩展，违反 RFC 2181 §5.1（"TTL 不得增加"）。
-        #   设 0 即恢复纯 RFC 行为。见 _calculate_ttl 的完整说明。
+        # ⚠ 抬升本身**就是违反 RFC 2181 §5.1**（"TTL 不得增加"），不是
+        #   什么"合规的非标准扩展"。设 0 即恢复纯 RFC 行为。
+        #   见 _calculate_ttl 的完整说明。
         try:
             self._ttl_floor_threshold = max(0, min(60, int(ttl_floor_threshold)))
         except (TypeError, ValueError):
@@ -378,14 +392,48 @@ class DNSCache:
             self._cache.move_to_end(key)
             entry._hit_count += 1
             self._stats["hits"] += 1
-            return entry.get_adjusted_response()
+        # ★ 锁外构建返回副本：get_adjusted_response 是纯 CPU（RRset 克隆 +
+        # Message 浅拷贝，实测 200-400µs），放在锁内会让所有并发查询串行化。
+        # entry 已被本协程的局部引用保活：即使随后被 LRU 淘汰 / 覆盖，
+        # 本次拿到的快照语义不变（淘汰只影响后续命中）。
+        return entry.get_adjusted_response()
+
+    async def get_wire(self, key: Tuple) -> Optional[bytes]:
+        """缓存命中时直接返回可回包的 wire（已含剩余 TTL，无需前端再序列化）。
+
+        与 get() 的差别：get() 返回 Message 副本（调用方可能还要改 ID / 排序 /
+        再序列化），get_wire() 直接给最终字节（AAAA 优先顺序 + 剩余 TTL 都已
+        写好），前端只需 ``set_response_id()`` 回填查询 ID 即可发送。
+        未命中 / 已过期返回 None；hits/misses 统计与 get() 完全一致
+        （两者是同一缓存的两种取用形式，调用方按场景任选其一）。
+        """
+        async with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                self._stats["misses"] += 1
+                return None
+
+            if entry.is_expired():
+                del self._cache[key]
+                self._stats["misses"] += 1
+                return None
+
+            self._cache.move_to_end(key)
+            entry._hit_count += 1
+            self._stats["hits"] += 1
+        return entry.get_cached_wire()
 
     async def set(
         self, key: Tuple, response: dns.message.Message, is_negative: bool = False,
         blocked: bool = False,
-    ):
+    ) -> Optional[bytes]:
         """
-        设置缓存条目
+        设置缓存条目；返回写入缓存所用的 wire bytes（未被缓存时返回 None）。
+
+        返回值用途：四个前端在"上游成功"路径上本来需要把响应序列化一次给
+        客户端、再在 cache.set 里序列化一次。现在直接复用 set 内的这一次
+        序列化结果（TTL 已按缓存寿命截断），省掉一次完整的 to_wire()。
+
         key: (qname, qtype, qclass)
         超过 MAX_CACHED_WIRE_SIZE 的响应不被缓存，避免单个大条目撑破内存
 
@@ -395,64 +443,99 @@ class DNSCache:
         条目（见 is_blocked_entry / discard），否则客户端会一直被旧缓存
         挡到 TTL 到期（最长 max_ttl）。
         """
-        async with self._lock:
-            # RFC 2308 §7：只有 NOERROR（含 NODATA）与 NXDOMAIN 可以缓存。
-            # REFUSED / SERVFAIL / FORMERR / NOTIMP 等**错误应答不入缓存**：
-            # 早期实现把 REFUSED 当负应答缓存 negative_ttl 秒，于是单台上游的
-            # 一次临时 REFUSED 就能让该域名在本机整个 TTL 内持续失败（服务
-            # 降级，且客户端拿到的是"权威拒绝"这种误导性结论）。
-            try:
-                if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
-                    return
-            except Exception:
-                pass
+        # ---- 锁外纯 CPU：rcode 判定 / TTL 推导 / TTL 截断 / 序列化 ----
+        # 旧实现把这一段全部放在 `async with self._lock` 内：一条 ~130µs 的
+        # 缓存写入期间，所有并发查询的 get/set 都被串行化（大响应更明显）。
+        # response 是调用方私有对象（刚由 from_wire 或 make_response 得到），
+        # 锁外读写不与其他协程共享。
+        #
+        # RFC 2308 §7：只有 NOERROR（含 NODATA）与 NXDOMAIN 可以缓存。
+        # REFUSED / SERVFAIL / FORMERR / NOTIMP 等**错误应答不入缓存**：
+        # 早期实现把 REFUSED 当负应答缓存 negative_ttl 秒，于是单台上游的
+        # 一次临时 REFUSED 就能让该域名在本机整个 TTL 内持续失败（服务
+        # 降级，且客户端拿到的是"权威拒绝"这种误导性结论）。
+        try:
+            if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+                return None
+        except Exception:
+            pass
 
+        # 计算 TTL（正应答基于上游原始 TTL；负应答按 RFC 2308 §5 取
+        # min(SOA.TTL, SOA.MINIMUM)，拿不到 SOA 才退回配置的 negative_ttl）
+        if is_negative:
+            ttl = self._negative_ttl_from_soa(response, blocked=blocked)
+        else:
+            ttl = self._calculate_ttl(response)
+
+        # RFC 2181 §5.1：TTL=0 的记录只能用于当前事务，不得缓存。
+        # 早期实现会照常插入并**先淘汰一条健康条目**，结果是每次 get 都 miss
+        # 却反复挤掉有效缓存，与 _calculate_ttl 里"TTL<=0 视为不可缓存"的
+        # 注释正好相反。
+        if ttl <= 0:
+            return None
+
+        # 把响应各段 RRset 的 TTL 截断到不高于缓存 TTL，再返回给客户端。
+        # 否则首次应答会携带上游原始 TTL（常见 86400），客户端（浏览器/系统
+        # 解析器）会把这条记录缓存一整天，而本地缓存只保留 max_ttl（默认
+        # 3600 秒）——上游换 IP 后客户端仍用旧记录，表现为「首次访问 TTL
+        # 特别大、刷新后才正常、某些站点打不开」。
+        _clamp_response_ttl(response, ttl)
+
+        # 统一保证缓存里/回包里的 AAAA 优先顺序（幂等）。放在这里而不是让四个
+        # 前端各自排序：get_cached_wire() 可能直接复用本函数序列化的 wire，
+        # 缓存顺序必须与前端历史行为（reorder 后再 to_wire）一致。
+        try:
+            reorder_answer_aaaa_first(response)
+        except Exception:
+            pass
+
+        # 一次性序列化 wire：既是缓存主存储，也是调用方回包的内容。
+        # 序列化可能失败（畸形 Message / 超过 request_payload 触发 dnspython
+        # 的 TooBig / 非法 rdata）。原实现让异常穿透到前端：hosts 与 blocked
+        # 分支没有 try 包裹，一个异常就会把整条请求变成 SERVFAIL。缓存本质是
+        # 加速层，写不进去就不写（返回 None，调用方自行序列化回包）。
+        try:
+            wire = response.to_wire()
+        except Exception as e:
+            logger.debug("缓存条目序列化失败（跳过缓存）: %s", e)
+            return None
+        if len(wire) > MAX_CACHED_WIRE_SIZE:
+            logger.debug("跳过缓存超大 DNS 响应: %d bytes (限制 %d)，key=%s",
+                         len(wire), MAX_CACHED_WIRE_SIZE, key)
+            self._stats["misses"] += 1
+            return None
+
+        # 主动预刷新：仅正应答入堆。拦截应答是 NXDOMAIN（answer 为空），
+        # 天然不入堆；hosts 的零地址映射（0.0.0.0 / ::）**必须显式排除**，
+        # 否则预刷新会重新走上游、把用户的映射覆盖成真实 IP。
+        want_prefetch = bool(
+            self.prefetch_enabled and ttl > 0 and response.answer
+            and not _is_zero_answer(response)
+        )
+
+        # 创建缓存条目（传入预序列化的 wire）
+        entry = CacheEntry.__new__(CacheEntry)
+        entry._wire = wire
+        entry._response_msg = response
+        entry.ttl = ttl
+        entry.created_at = time.time()
+        entry.epoch = self._current_epoch
+        entry._hit_count = 0
+        # 必须显式初始化调度序号：__slots__ 已声明 _seq，未赋值时任何读取
+        # （pop_due_prefetch / 调试 / 未来的清理逻辑）都会抛 AttributeError。
+        # 与 rebuild()/defrag() 保持一致（0 = 未调度）。
+        entry._seq = 0
+        entry.blocked = bool(blocked)
+        # 秒级 wire 缓存：本次序列化的结果正好是「remaining == ttl」的版本，
+        # 直接作为首个缓存值（同一秒内的命中可零序列化返回）。
+        entry._ttl_wire = wire
+        entry._ttl_wire_ttl = ttl
+
+        # ---- 锁内只做 O(1) 的容器操作 ----
+        async with self._lock:
             # 如果已存在，先删除
             if key in self._cache:
                 del self._cache[key]
-
-            # 计算 TTL（正应答基于上游原始 TTL；负应答按 RFC 2308 §5 取
-            # min(SOA.TTL, SOA.MINIMUM)，拿不到 SOA 才退回配置的 negative_ttl）
-            if is_negative:
-                ttl = self._negative_ttl_from_soa(response)
-            else:
-                ttl = self._calculate_ttl(response)
-
-            # RFC 2181 §5.1：TTL=0 的记录只能用于当前事务，不得缓存。
-            # 早期实现会照常插入并**先淘汰一条健康条目**，结果是每次 get 都 miss
-            # 却反复挤掉有效缓存，与 _calculate_ttl 里"TTL<=0 视为不可缓存"的
-            # 注释正好相反。
-            if ttl <= 0:
-                return
-
-            # 把响应各段 RRset 的 TTL 截断到不高于缓存 TTL，再返回给客户端。
-            # 否则首次应答会携带上游原始 TTL（常见 86400），客户端（浏览器/系统
-            # 解析器）会把这条记录缓存一整天，而本地缓存只保留 max_ttl（默认
-            # 3600 秒）——上游换 IP 后客户端仍用旧记录，表现为「首次访问 TTL
-            # 特别大、刷新后才正常、某些站点打不开」。
-            _clamp_response_ttl(response, ttl)
-
-            # 一次性序列化 wire，避免重复 to_wire() 调用
-            wire = response.to_wire()
-            if len(wire) > MAX_CACHED_WIRE_SIZE:
-                logger.debug("跳过缓存超大 DNS 响应: %d bytes (限制 %d)，key=%s",
-                             len(wire), MAX_CACHED_WIRE_SIZE, key)
-                self._stats["misses"] += 1
-                return
-
-            # 创建缓存条目（传入预序列化的 wire）
-            entry = CacheEntry.__new__(CacheEntry)
-            entry._wire = wire
-            entry._response_msg = response
-            entry.ttl = ttl
-            entry.created_at = time.time()
-            entry.epoch = self._current_epoch
-            entry._hit_count = 0
-            # 必须显式初始化调度序号：__slots__ 已声明 _seq，未赋值时任何读取
-            # （pop_due_prefetch / 调试 / 未来的清理逻辑）都会抛 AttributeError。
-            # 与 rebuild()/defrag() 保持一致（0 = 未调度）。
-            entry._seq = 0
-            entry.blocked = bool(blocked)
 
             # LRU 淘汰
             while len(self._cache) >= self.max_size:
@@ -463,12 +546,9 @@ class DNSCache:
             self._stats["size"] = len(self._cache)
             # ★ P1: 记录一次插入（用于 defrag 触发计数）
             self._insert_count += 1
-            # 主动预刷新：仅正应答入堆。拦截应答是 NXDOMAIN（answer 为空），
-            # 天然不入堆；hosts 的零地址映射（0.0.0.0 / ::）**必须显式排除**，
-            # 否则预刷新会重新走上游、把用户的映射覆盖成真实 IP。
-            if (self.prefetch_enabled and ttl > 0 and response.answer
-                    and not _is_zero_answer(response)):
+            if want_prefetch:
                 self._schedule_prefetch(key, entry)
+        return wire
 
     async def discard(self, key: Tuple) -> bool:
         """按缓存键删除单条条目，返回是否真的删除了条目。
@@ -498,17 +578,29 @@ class DNSCache:
             entry = self._cache.get(key)
             return bool(entry is not None and getattr(entry, "blocked", False))
 
-    def _negative_ttl_from_soa(self, response: dns.message.Message) -> int:
+    def _negative_ttl_from_soa(self, response: dns.message.Message,
+                               blocked: bool = False) -> int:
         """负应答缓存时长（RFC 2308 §5：min(SOA.TTL, SOA.MINIMUM)）
 
-        `negative_ttl` 作为**上限**（用户希望负应答不要缓存太久）：
+        普通负应答：`negative_ttl` 作为**上限**（用户希望负应答不要缓存太久）：
           - SOA 允许 900s、negative_ttl=60 → 60（尊重配置上限）
           - SOA 只允许 5s、negative_ttl=60  → 5（不得超过权威授权时长）
+
+        拦截占位（blocked=True）：上限改用 `max_ttl`。`make_block_response`
+        已按 `cache.max_ttl` 生成 SOA（这是**故意违反 RFC 2181 §5.1** 的
+        拦截策略，见该函数注释）。若这里仍用 negative_ttl(60) 封顶，会出现
+        "客户端按 3600 缓存、本地 60 秒就重建"的错位：每分钟都要重新构造
+        NXDOMAIN+SOA 并写缓存，正好抵消了抬 TTL 的目的。规则放宽后由
+        `_sweep_cache_after_filter_load` 按 blocked 标记精确清理，不会把
+        客户端挡到 TTL 到期。
+
         拿不到 authority SOA（本地生成的拦截 NXDOMAIN、上游未回 SOA）时
-        退回 negative_ttl。
+        退回对应上限。
         """
         try:
             cap = max(1, int(self.negative_ttl))
+            if blocked:
+                cap = max(1, int(self.max_ttl))
             max_ttl = max(1, int(self.max_ttl))
             for rrset in response.authority:
                 if rrset.rdtype != dns.rdatatype.SOA:
@@ -531,7 +623,7 @@ class DNSCache:
         return max(1, min(int(self.negative_ttl), int(self.max_ttl)))
 
     def _calculate_ttl(self, response: dns.message.Message) -> int:
-        """从 DNS 响应中计算缓存 TTL（RFC 2181 §5.1 + 一处显式标注的非标准扩展）
+        """从 DNS 响应中计算缓存 TTL（RFC 2181 §5.1 + 一处**明确违反该条**的抬升）
 
         语义：
           - 取响应 answer 段中最小的有效 TTL 作为基线（权威授权时长）；
@@ -543,9 +635,10 @@ class DNSCache:
                 这类 1-5 秒的记录通常是 DDNS / 健康检查 / 动态调度，变化极快，
                 强行缓存在原地会让客户端拿到过期数据；
               * 完全没有 TTL 信息 → 用 max(default_ttl, min_ttl) 兜底；
-          - ⚠ "TTL > 阈值时抬到 min_ttl"这一步是**非标准扩展**，违反 RFC 2181
-            §5.1（"TTL 不得增加"；BIND 的 min-cache-ttl 同样被官方标注为非标准）。
-            把 `cache.ttl_floor_threshold` 设为 0 即完全关闭，回到纯 RFC 行为：
+          - ⚠ "TTL > 阈值时抬到 min_ttl"这一步**就是违反 RFC 2181 §5.1**
+            （"TTL 不得增加"），不是"合规的非标准扩展"；BIND 的 min-cache-ttl
+            同样被官方标注为非标准，但这不改变"违反"的事实。把
+            `cache.ttl_floor_threshold` 设为 0 即完全关闭，回到纯 RFC 行为：
             此时一律 `min(上游 TTL, max_ttl)`；
           - TTL <= 0 视为不可缓存（返回 0）。
 
@@ -563,29 +656,32 @@ class DNSCache:
                 resp_ttl = t
         if resp_ttl is None:
             # 完全没有 TTL 信息来源（空 answer / 无 rrset）→ 兜底基线。
-            # min_ttl 的**唯一**作用点：保证这类条目至少缓存 min_ttl 秒。
             resp_ttl = max(self.default_ttl, self.min_ttl)
         if resp_ttl <= 0:
             return 0
-        # RFC 2181 §5.1：只允许向下钳制（max_ttl 封顶），绝不向上抬升。
-        capped = min(resp_ttl, self.max_ttl)
-        # ---- 非标准扩展：min_ttl 下限（豁免极短 TTL）----
-        # 规则：**只有上游 TTL > ttl_floor_threshold（默认 5s）的记录**才把不足
-        #       min_ttl 的缓存寿命抬到 min_ttl；TTL <= 阈值的极短记录**完全尊重
-        #       权威原值**（1-5 秒通常是 DDNS / 健康检查 / 动态调度，变化极快，
-        #       强行原地缓存会让客户端拿到过期数据）。
-        # ⚠ 抬升这一步明确违反 RFC 2181 §5.1（"TTL 不得增加"；BIND 的
-        #   min-cache-ttl 同样被官方标注为非标准扩展）。设
-        #   cache.ttl_floor_threshold: 0 → 关闭，回到纯 RFC 行为（一律只向下钳制）。
-        #   副作用：抬升后缓存寿命变长，get_adjusted_response() 返回给客户端的
-        #   TTL（= 缓存剩余寿命）也随之变大，客户端会被动延长缓存——这正是
-        #   "常规下限保护"想要的效果，但它同时也是同一处 RFC 偏离。
+
         threshold = getattr(self, "_ttl_floor_threshold", 0)
-        if (threshold > 0
-                and resp_ttl > threshold
-                and self.min_ttl > capped):
-            capped = min(self.min_ttl, self.max_ttl)
-        return max(1, capped)
+        if threshold <= 0:
+            # 关闭抬升/抖动：纯 RFC 行为（只向下钳制到 max_ttl）
+            return max(1, min(resp_ttl, self.max_ttl))
+        if resp_ttl <= threshold:
+            # 极短 TTL 豁免：完全尊重权威原值（DDNS/健康检查/动态调度）
+            return max(1, resp_ttl)
+
+        # 非豁免记录：以 default_ttl 为基底，在 [base, max_ttl] 内取随机 TTL。
+        # 目的：避免所有条目同一 TTL、同一刻集体过期（缓存雪崩），并且让
+        # max_ttl 真正成为上限（而不是恒等于 default_ttl）。
+        # 随机源用 secrets（操作系统 CSPRNG / 熵池），不是 Mersenne Twister：
+        # 真随机更难被预测，避免攻击者推算同一批域名的过期时刻。
+        # ⚠ 这**违反 RFC 2181 §5.1**：缓存寿命可能远超权威给的 TTL。
+        #   想恢复纯 RFC：ttl_floor_threshold 设 0；想把风险调小：把
+        #   default_ttl 调小（随机下限随之变小）。
+        max_ttl = max(1, int(self.max_ttl))
+        base = max(1, min(int(self.default_ttl), max_ttl))
+        base = max(base, min(int(self.min_ttl), max_ttl))
+        if max_ttl <= base:
+            return base
+        return base + secrets.randbelow(max_ttl - base + 1)
 
     async def evict_largest(self, ratio: float = 0.2) -> int:
         """按估算字节大小淘汰最大的 N% 条目（跳过已过期条目）。
@@ -827,6 +923,10 @@ class DNSCache:
                 entry._hit_count = 0          # 重置命中计数
                 entry._seq = 0                # 调度序号由 _schedule_prefetch 重分配
                 entry.blocked = blocked       # 保留拦截占位标记
+                # __slots__ 字段必须在 __new__ 后显式赋值，否则首次
+                # get_cached_wire() 读取会抛 AttributeError（-1 = 无缓存）
+                entry._ttl_wire = None
+                entry._ttl_wire_ttl = -1
                 self._cache[key] = entry
                 # 保留原预刷新调度（刷新时刻基于 created_at，不受 rebuild 影响）
                 if key in old_scheduled and ttl > 0:
@@ -871,6 +971,9 @@ class DNSCache:
                 entry._hit_count = hit_count
                 entry._seq = 0
                 entry.blocked = blocked   # 保留拦截占位标记
+                # 同 rebuild()：__slots__ 字段显式初始化（见 get_cached_wire）
+                entry._ttl_wire = None
+                entry._ttl_wire_ttl = -1
                 self._cache[key] = entry
                 if key in old_scheduled and ttl > 0:
                     self._schedule_prefetch(key, entry)
@@ -926,4 +1029,5 @@ class DNSCache:
             if entry.is_expired():
                 del self._cache[key]
                 return None
-            return entry.get_adjusted_response()
+        # 与 get() 一致：RRset 克隆在锁外做，避免串行化并发查询
+        return entry.get_adjusted_response()

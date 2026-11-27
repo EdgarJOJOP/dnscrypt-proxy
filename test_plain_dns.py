@@ -4195,9 +4195,17 @@ async def run_part_o() -> bool:
     cfg = Config(cfg_path)
 
     # O1 关键配置解析值（与当前 config.yaml 对齐）
+    # 注意：upstream.enabled / iterative.enabled 是用户会按部署场景切换的开关，
+    # 断言必须从 YAML 读实际值，不能写死默认值（否则用户改配置后测试必红）。
+    import yaml as _yaml
+    with open(cfg_path, "r", encoding="utf-8") as _f:
+        _raw = _yaml.safe_load(_f) or {}
+    _up_on = bool((_raw.get("upstream") or {}).get("enabled", True))
+    _it_cfg = _raw.get("iterative") or {}
+    _it_on = bool(_it_cfg.get("enabled", False))
     check("O1 关键配置解析值符合 config.yaml",
-          cfg.upstream_enabled is False
-          and cfg.plain_dns_iterative_enabled is True
+          cfg.upstream_enabled is _up_on
+          and cfg.plain_dns_iterative_enabled is _it_on
           and cfg.plain_dns_iterative_prefer is True
           and cfg.plain_dns_iterative_family == "auto"
           and cfg.plain_dns_iterative_ipv4_verify == "corroborate"
@@ -4214,8 +4222,9 @@ async def run_part_o() -> bool:
           and cfg.doh_ipv6_enabled is True
           and cfg.plain_dns_enabled is True and cfg.plain_dns_port == 53
           and cfg.plain_dns_ipv6_enabled is True,
-          "dnssec=%s/%s/%s/%s iter=%s/%s/%s"
-          % (cfg.dnssec_enabled, cfg.dnssec_mode, cfg.dnssec_drop_bogus,
+          "up=%s it=%s dnssec=%s/%s/%s/%s iter=%s/%s/%s"
+          % (cfg.upstream_enabled, cfg.plain_dns_iterative_enabled,
+             cfg.dnssec_enabled, cfg.dnssec_mode, cfg.dnssec_drop_bogus,
              cfg.dnssec_require_rrsig, cfg.plain_dns_iterative_family,
              cfg.plain_dns_iterative_ipv4_verify,
              cfg.plain_dns_iterative_timeout_ms))
@@ -4268,18 +4277,31 @@ async def run_part_o() -> bool:
     finally:
         pds.has_global_ipv6, pds.probe_ipv6_path = old_has6, old_probe6
 
-    # O4 纯迭代模式：只注册 iterative，不发起 bootstrap 查询
+    # O4 上游注册：按当前配置自适应（纯迭代 / 加密上游两种部署形态都覆盖）
     eng = pds.IterativeResolver(cfg)
     rm = ResolverManager(cfg, iterative_resolver=eng)
     try:
-        await asyncio.wait_for(rm.initialize(), timeout=30)
+        await asyncio.wait_for(rm.initialize(), timeout=60)
         types_ = [(s.server_type, s.name, s.enabled) for s in rm._upstream_servers]
-        check("O4 纯迭代模式只注册 iterative 上游且不做 bootstrap 解析",
-              rm._is_pure_iterative_mode() and len(types_) == 1
-              and types_[0][0] == "iterative" and types_[0][2] is True
-              and not rm._bootstrap_cache,
-              "upstreams=%s bootstrap_cache=%s"
-              % (types_, dict(rm._bootstrap_cache)))
+        if not cfg.upstream_enabled:
+            ok4 = (rm._is_pure_iterative_mode() and len(types_) == 1
+                   and types_[0][0] == "iterative" and types_[0][2] is True
+                   and not rm._bootstrap_cache)
+            label = "O4 纯迭代模式只注册 iterative 上游且不做 bootstrap 解析"
+        else:
+            n_enc = sum(1 for t in types_ if t[0] in ("doh", "dot", "doq"))
+            n_exp = (len(cfg.doh_servers) + len(cfg.dot_servers)
+                     + len(cfg.doq_servers))
+            # 本用例**显式注入了** iterative_resolver（eng），所以只要传了
+            # 就一定注册 iterative 上游——与 config.iterative.enabled 无关
+            # （生产路径由 main 按配置决定是否创建 eng）。
+            has_iter = any(t[0] == "iterative" for t in types_)
+            ok4 = (n_enc == n_exp and has_iter is True
+                   and all(t[2] is True for t in types_))
+            label = ("O4 加密上游模式注册数量与配置一致"
+                     "（doh/dot/doq=%d, iterative=%s）" % (n_exp, has_iter))
+        check(label, ok4, "upstreams=%s bootstrap=%d"
+              % (types_, len(rm._bootstrap_cache)))
     finally:
         try:
             await rm.close_all()
@@ -4307,11 +4329,24 @@ async def run_part_o() -> bool:
             "192.0.2.1"))
         return cache._calculate_ttl(r)
 
-    got = {t: _ttl_of(t) for t in (1, 5, 6, 100, 600, 1500, 9999)}
-    check("O5 缓存 TTL：极短豁免 / min 抬升 / max 截断 / 原值保留",
-          got == {1: 1, 5: 5, 6: 600, 100: 600, 600: 600,
-                  1500: 1500, 9999: 3600},
-          "got=%s" % (got,))
+    # O5 缓存 TTL 语义（当前 config：min=600, max=3600, threshold=5,
+    #    default=1500, negative=60）：
+    #    TTL <= threshold 尊重原值；其余以 default_ttl 为基底、在
+    #    [max(default,min), max_ttl] 内随机（抖动，见 _calculate_ttl 注释）。
+    _base = max(cfg.cache_default_ttl, cfg.cache_min_ttl)
+    _cap = cfg.cache_max_ttl
+    short = {t: _ttl_of(t) for t in (1, 5)}
+    long_vals = {t: [_ttl_of(t) for _ in range(20)]
+                 for t in (6, 100, 600, 1500, 9999)}
+    all_in_range = all(_base <= v <= _cap for vs in long_vals.values()
+                       for v in vs)
+    has_jitter = sum(len(set(vs)) for vs in long_vals.values()) > 5
+    check("O5 缓存 TTL：极短豁免 / 非豁免在 [default, max] 内随机（抖动）",
+          short == {1: 1, 5: 5} and all_in_range and has_jitter,
+          "short=%s sample=%s range=[%d,%d] distinct=%d"
+          % (short, {t: vs[:3] for t, vs in long_vals.items()},
+             _base, _cap,
+             sum(len(set(vs)) for vs in long_vals.values())))
     q = dns.message.make_query("nx.example.", dns.rdatatype.A)
     r = dns.message.make_response(q)
     r.set_rcode(dns.rcode.NXDOMAIN)

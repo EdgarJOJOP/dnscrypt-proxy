@@ -7,16 +7,126 @@ DNS 响应工具函数
 
 import ipaddress
 import socket
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import dns.message
+import dns.name
 import dns.rdatatype
 import dns.flags
 import dns.rcode
 import dns.rrset
+import dns.rdtypes.ANY.OPT
+import dns.wire
 
 # 本机是否存在全局 IPv6 地址（进程内缓存；网络变化后可 reset_ipv6_probe()）
 _HAS_GLOBAL_IPV6: Optional[bool] = None
+
+
+class QueryFields(NamedTuple):
+    """轻量解析出的查询关键字段（不构造 Message）"""
+    qid: int
+    flags: int
+    qname: dns.name.Name
+    rdtype: int
+    rdclass: int
+    do_bit: bool
+    cd_bit: bool
+    payload: int = 0      # OPT CLASS（EDNS payload size），无 OPT 时为 0
+    edns_ttl: int = 0     # OPT TTL（含 EDNS version 与 DO 位），无 OPT 时为 0
+
+
+def parse_query_fields(data: bytes) -> Optional[QueryFields]:
+    """轻量查询解析：只取 header + question + OPT(DO 位)，不构造 Message。
+
+    四个前端进入热路径时只需要这些字段（缓存键/过滤/日志/ID 回填），而
+    ``dns.message.from_wire`` 实测约 55µs——它要构造 Message、解析 EDNS
+    options、遍历 section、包装 TSIG 等，对普通客户端查询是纯浪费。这里用
+    dnspython 自己的 ``dns.wire.Parser`` 只读需要的字段，实测约 20µs。
+
+    快路径只覆盖常规形态：QDCOUNT=1、无 answer/authority、至多 1 条 OPT。
+    任何非常规/畸形包（多问题、带 TSIG、压缩指针异常、截断）返回 None，
+    调用方回退 ``from_wire``，语义与异常处理保持不变。
+    """
+    try:
+        n = len(data)
+        if n < 12:
+            return None
+        qid = (data[0] << 8) | data[1]
+        flags = (data[2] << 8) | data[3]
+        qd = (data[4] << 8) | data[5]
+        an = (data[6] << 8) | data[7]
+        ns = (data[8] << 8) | data[9]
+        ar = (data[10] << 8) | data[11]
+        if qd != 1 or an != 0 or ns != 0 or ar > 1:
+            return None
+        parser = dns.wire.Parser(data)
+        parser.get_bytes(12)
+        qname = dns.name.from_wire_parser(parser)
+        rdtype = parser.get_uint16()
+        rdclass = parser.get_uint16()
+        do_bit = False
+        payload = 0
+        edns_ttl = 0
+        if ar == 1:
+            # 附加记录必须是 OPT（TSIG/SIG(0) 等一律回退完整解析）
+            optname = dns.name.from_wire_parser(parser)
+            if optname != dns.name.root:
+                return None
+            otype = parser.get_uint16()
+            oclass = parser.get_uint16()
+            ottl = parser.get_uint32()
+            olen = parser.get_uint16()
+            parser.get_bytes(olen)
+            if otype != dns.rdatatype.OPT:
+                return None
+            # RFC 6891 §6.1.4：DO 位是 OPT TTL 的最高位
+            do_bit = bool(ottl & 0x8000)
+            payload = oclass
+            edns_ttl = ottl
+        return QueryFields(qid, flags, qname, rdtype, rdclass, do_bit,
+                           bool(flags & dns.flags.CD), payload, edns_ttl)
+    except Exception:
+        return None
+
+
+_OPT_RDATA_CACHE: dict = {}
+
+
+def parse_query_message(data: bytes) -> dns.message.Message:
+    """轻量构造查询 Message（只含 header/question/OPT），失败回退 from_wire。
+
+    用于把四个前端的入口从 ``dns.message.from_wire``（约 55-60µs）换成
+    "只解析必要字段 + 构造最小 Message"（约 30µs），而**不改变前端其余
+    代码**：``query.question[0]``、``query.id``、``query.edns``、
+    ``make_response(query)`` 等用法保持不变。
+
+    与 from_wire 的差异只在 EDNS options（cookie/padding 等）不再解析——
+    四个前端都不使用 query.options（make_response 也不复制 options），
+    因此对行为无影响；非常规包（多 question/TSIG/非 OPT 附加/截断）走
+    from_wire，语义与异常处理完全不变。
+    """
+    fields = parse_query_fields(data)
+    if fields is None:
+        return dns.message.from_wire(data)
+    msg = dns.message.Message(fields.qid)
+    msg.flags = fields.flags
+    msg.question.append(
+        dns.rrset.RRset(fields.qname, fields.rdclass, fields.rdtype))
+    if fields.payload:
+        # OPT 的 CLASS = payload size，TTL 含 EDNS version + DO 位。
+        # OPT rdata 不可变，按 payload 缓存（构造一次约 7.6µs，命中后 0）。
+        rd = _OPT_RDATA_CACHE.get(fields.payload)
+        if rd is None:
+            rd = dns.rdtypes.ANY.OPT.OPT(
+                fields.payload, dns.rdatatype.OPT, ())
+            if len(_OPT_RDATA_CACHE) < 128:
+                _OPT_RDATA_CACHE[fields.payload] = rd
+        opt = dns.rrset.RRset(dns.name.root, fields.payload,
+                              dns.rdatatype.OPT)
+        opt.ttl = fields.edns_ttl
+        opt.items = {rd: None}
+        msg.opt = opt
+    return msg
 
 
 def has_global_ipv6() -> bool:
@@ -193,6 +303,45 @@ def sort_dns_response_wire(wire_bytes):
         return wire_bytes
 
 
+def set_response_id(wire_bytes: bytes, new_id: int) -> bytes:
+    """零解析改写 DNS 响应的 ID（header 前 2 字节）。
+
+    为什么不用 ``from_wire → 改 id → to_wire``：四个前端都要在返回前做一次
+    ID 回填（DoH/DoQ 上游按 RFC 8484/9250 用 ID=0 提问，响应 ID 必须改回
+    客户端查询的 ID），完整解析+重新序列化一条普通响应实测约 370µs，而 header
+    的 ID 是固定偏移的 2 字节，直接替换在协议上完全等价（不动任何 section，
+    也不改变报文长度）。对 ID 已正确的响应幂等（返回原对象，零拷贝）。
+    """
+    if not wire_bytes or len(wire_bytes) < 2:
+        return wire_bytes
+    try:
+        nid = int(new_id) & 0xFFFF
+        if wire_bytes[0] == (nid >> 8) and wire_bytes[1] == (nid & 0xFF):
+            return wire_bytes
+        return bytes((nid >> 8, nid & 0xFF)) + wire_bytes[2:]
+    except Exception:
+        return wire_bytes
+
+
+def enable_tcp_nodelay(writer) -> bool:
+    """对 asyncio StreamWriter 的 TCP 套接字开启 TCP_NODELAY（禁用 Nagle）。
+
+    为什么重要：DNS 查询/响应都是几十字节的小包。Nagle 算法会把小包攒到
+    ACK 或满 MSS 才发，Linux 默认开启时单次 TCP DNS 查询可能平白多等
+    40ms（经典 delay-ACK 交互）；Windows 默认行为不一。服务端与客户端两侧
+    都显式设置 TCP_NODELAY 后，小包立即发送，TCP/DoT 的延迟可预期。
+    失败（非 TCP / 套接字已关闭）只返回 False，不影响服务。
+    """
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return False
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return True
+    except Exception:
+        return False
+
+
 # ============================================================
 # 拦截应答统一构造（NXDOMAIN + SOA）
 # ============================================================
@@ -200,19 +349,24 @@ def sort_dns_response_wire(wire_bytes):
 # 合成 SOA 使用的域：blocked.invalid. 按 RFC 6761 保留，不会被误解析到真实域。
 BLOCK_SOA_MNAME = "blocked.invalid."
 BLOCK_SOA_RNAME = "hostmaster.blocked.invalid."
-DEFAULT_BLOCK_NEGATIVE_TTL = 60
 # SOA 的 refresh / retry / expire 与 AdGuard Home 的负应答字段一致。
 BLOCK_SOA_REFRESH = 3600
 BLOCK_SOA_RETRY = 600
 BLOCK_SOA_EXPIRE = 86400
 _MAX_TTL = 0xFFFFFFFF
 
+# 拦截应答的缺省 TTL（仅在拿不到 config.cache_max_ttl 时兜底；正常路径
+# 跟随 cache.max_ttl，见 make_block_response 的 TTL 说明）。
+DEFAULT_BLOCK_TTL = 60
+# 兼容旧名（历史调用点）
+DEFAULT_BLOCK_NEGATIVE_TTL = DEFAULT_BLOCK_TTL
 
-def normalize_block_negative_ttl(value, default=DEFAULT_BLOCK_NEGATIVE_TTL):
-    """把配置里的 cache_negative_ttl 归一化为合法的 SOA TTL/MINIMUM。
+
+def normalize_block_ttl(value, default=DEFAULT_BLOCK_TTL):
+    """把配置里的拦截 TTL 归一化为合法的 SOA TTL/MINIMUM。
 
     - None / 0 / 负数 / 非整数 / 超出 32 位 → default（60）；
-    - 合法值原样返回（字符串数字也接受，兼容 YAML 里写成 "60"）。
+    - 合法值原样返回（字符串数字也接受，兼容 YAML 里写成 "3600"）。
 
     为什么不在调用点各自 `int(... or 60)`：原实现里负数会让
     `dns.rrset.from_text` 抛异常并被静默吞掉，结果是“配置写了负数时
@@ -227,6 +381,10 @@ def normalize_block_negative_ttl(value, default=DEFAULT_BLOCK_NEGATIVE_TTL):
     return ttl
 
 
+# 兼容旧名
+normalize_block_negative_ttl = normalize_block_ttl
+
+
 def make_block_response(query, config=None, *, negative_ttl=None):
     """构造“被过滤规则拦截”的统一 DNS 应答：NXDOMAIN + 合成 SOA。
 
@@ -239,9 +397,26 @@ def make_block_response(query, config=None, *, negative_ttl=None):
     - ``rcode = NXDOMAIN``；
     - ``RA=1``（本机是递归服务端，RFC 1035 §4.1.1）；
     - authority 附一条 SOA：owner=查询名，MNAME=blocked.invalid.，
-      RNAME=hostmaster.blocked.invalid.，``MINIMUM=TTL=cache_negative_ttl``。
-      RFC 2308 §5 规定客户端按 ``min(SOA.TTL, SOA.MINIMUM)`` 缓存负应答；
+      RNAME=hostmaster.blocked.invalid.，``MINIMUM = TTL = cache.max_ttl``。
       没有 SOA 时客户端（浏览器 / B 站客户端）会立刻重试。
+
+    TTL 策略（**明知违反 RFC，故意这么做**）：
+      - 拦截应答的 SOA TTL / MINIMUM 取 ``cache.max_ttl``（默认 3600），
+        而不是 ``cache.negative_ttl``（默认 60）。
+      - 这**直接违反 RFC 2181 §5.1**（"TTL 不得增加"）：权威侧给的
+        negative_ttl 是 60，我们对外宣告 3600；也**偏离 RFC 2308 §5** 的
+        负缓存时长语义（客户端按 min(SOA.TTL, SOA.MINIMUM) 缓存，我们
+        人为把它抬到 max_ttl）。注释里不再把它包装成"非标准扩展"——
+        它就是违反，记录在此以免后来者误以为是合规行为。
+      - 为什么明知违反还要做：被拦域名（广告/追踪/恶意）会被浏览器/系统
+        解析器以 1-2 秒的节奏反复重试；TTL=60 意味着每分钟都要重新构造
+        NXDOMAIN+SOA 并写缓存，前端重试风暴会挤占事件循环。抬到 max_ttl
+        后客户端按"域名不存在"缓存更久，服务端重复构造显著减少。
+      - 安全补偿：规则放宽（删规则 / 加 ``@@`` 例外 / hosts 白名单）时，
+        ``_sweep_cache_after_filter_load`` 按条目的 blocked 标记精确清理，
+        不会让客户端被旧拦截结果挡到 TTL 到期。
+      - hosts 自定义映射（``hosts.enabled: true`` 且带 IP）不走本函数，
+        仍按映射自身的 TTL（3600）返回，不受此策略影响。
 
     与 0.0.0.0/:: 方案的区别：不返回任何地址，客户端按“域名不存在”处理，
     不会去连 0.0.0.0 反复重试（实测 0.0.0.0 会让 data.bilibili.com 一次
@@ -249,7 +424,8 @@ def make_block_response(query, config=None, *, negative_ttl=None):
 
     Args:
         query: 原始查询 ``dns.message.Message``（可以是无 question 的畸形包）。
-        config: 可选配置对象；读取 ``cache_negative_ttl``。
+        config: 可选配置对象；优先读 ``cache_max_ttl``，缺失时退回
+            ``cache_negative_ttl``。
         negative_ttl: 显式 TTL，优先于 config（主要供测试 / 调用方覆盖）。
 
     Returns:
@@ -260,10 +436,12 @@ def make_block_response(query, config=None, *, negative_ttl=None):
     response.flags |= dns.flags.RA
 
     if negative_ttl is None:
-        raw = (getattr(config, "cache_negative_ttl", None)
-               if config is not None else None)
-        negative_ttl = raw
-    ttl = normalize_block_negative_ttl(negative_ttl)
+        if config is not None:
+            # 优先 cache.max_ttl（默认 3600）；旧配置对象退化为
+            # cache_negative_ttl（60）。
+            negative_ttl = (getattr(config, "cache_max_ttl", None)
+                            or getattr(config, "cache_negative_ttl", None))
+    ttl = normalize_block_ttl(negative_ttl)
 
     # 没有 question 的畸形查询（QTYPE 缺失 / 头部损坏）仍返回 NXDOMAIN，
     # 只是不附 SOA——绝不在这里抛异常，否则前端会把它变成 SERVFAIL，

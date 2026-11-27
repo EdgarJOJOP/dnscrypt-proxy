@@ -1077,7 +1077,7 @@ class DNSProxyApp:
                         q.flags |= dns.flags.CD
                     if self.resolver_manager is None:
                         return False
-                    result = await self.resolver_manager.resolve(q.to_wire())
+                    result = await self.resolver_manager.resolve(q.to_wire(), query=q)
                     if result is None:
                         return False
                     resp = dns.message.from_wire(result)

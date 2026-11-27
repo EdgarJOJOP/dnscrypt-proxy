@@ -16,9 +16,11 @@ import socket
 import struct
 import sys
 import time
+from functools import lru_cache
 from typing import Optional, Dict, Tuple, Any, List
 
 import dns.message
+import dns.name
 import dns.exception
 import dns.query
 import dns.asyncquery
@@ -36,6 +38,9 @@ from dns_utils import (
     has_global_ipv6,
     probe_ipv6_path,
     make_block_response,
+    set_response_id,
+    enable_tcp_nodelay,
+    parse_query_fields,
 )
 
 from config import Config, DEFAULT_ROOT_SERVERS
@@ -194,8 +199,90 @@ def _disable_udp_connreset(sock: socket.socket) -> bool:
 def _safe_qname(qname: str) -> str:
     """过滤 qname 中非可见 ASCII 字符（security_review MEDIUM-1：
     LAN 客户端可经 qname 注入控制序列/伪造日志行——info 级日志进
-    控制台与 proxy.log，须清洗后再记录）"""
-    return "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in str(qname))
+    控制台与 proxy.log，须清洗后再记录）
+
+    2026-11：加 LRU 缓存。迭代解析每跳都会为若干条 DEBUG 日志构造
+    ``_safe_qname(qname)``（即使 DEBUG 未开启，实参也会先被求值），
+    单域名 3-5 跳就要清洗 10+ 次；域名高度重复，缓存命中后只剩一次
+    字典查找。缓存有界（4096），随机域名攻击不会撑大内存。
+    """
+    return _safe_qname_cached(qname if isinstance(qname, str) else str(qname))
+
+
+@lru_cache(maxsize=4096)
+def _safe_qname_cached(qname: str) -> str:
+    """_safe_qname 的实际实现（可哈希的 str 入参，见上）"""
+    return "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in qname)
+
+
+def _cached_name(qname) -> "dns.name.Name":
+    """qname → dns.name.Name（进程级 LRU 缓存，见 _cached_name_str）
+
+    迭代解析的每一跳都要把 qname 转成 Name 做子域/相等判断（``_iterate``
+    里的 owner 校验、referral bailiwick 校验、CNAME 目标等），实测一次
+    ``dns.name.from_text`` 约 20-30µs，一条 3-5 跳的链要转 30+ 次。
+    Name 对象不可变（dnspython 的 immutable 保护），共享安全；lru_cache
+    有界（4096），随机域名攻击下的内存增长有上限。
+    """
+    if isinstance(qname, dns.name.Name):
+        return qname
+    return _cached_name_str(str(qname))
+
+
+@lru_cache(maxsize=4096)
+def _cached_name_str(qname: str) -> "dns.name.Name":
+    return dns.name.from_text(qname)
+
+
+def _skip_dns_name(wire: bytes, off: int, end: int) -> int:
+    """跳过 wire 中的一个 DNS name，返回下一个字节偏移；失败返回 -1。
+
+    支持普通 label 与压缩指针（指针即名字终点）。只用于查询报文的快速
+    扫描（qname 通常不含指针），任何保留 label 类型都视为不可解析。
+    """
+    while off < end:
+        b = wire[off]
+        if b == 0:
+            return off + 1
+        if b & 0xC0 == 0xC0:
+            return off + 2 if off + 2 <= end else -1
+        if b & 0xC0:
+            return -1
+        off += 1 + b
+    return -1
+
+
+def _scan_single_opt_payload(wire: bytes, qdcount: int, arcount: int) -> Optional[int]:
+    """零解析读取「answer/authority 段为空」查询里的 EDNS(OPT) payload。
+
+    仅处理常规查询形态（QDCOUNT 个 question + ARCOUNT 条附加记录），
+    命中 type=41 时返回其 CLASS 字段（即请求者声明的 UDP payload size）。
+    遇到压缩指针以外的异常形态 / 越界 一律返回 None，让调用方回退到
+    dnspython 完整解析，绝不因为快速路径改变语义。
+    """
+    try:
+        off = 12
+        end = len(wire)
+        for _ in range(qdcount):
+            off = _skip_dns_name(wire, off, end)
+            if off < 0 or off + 4 > end:
+                return None
+            off += 4
+        for _ in range(arcount):
+            off = _skip_dns_name(wire, off, end)
+            if off < 0 or off + 10 > end:
+                return None
+            rtype = int.from_bytes(wire[off:off + 2], "big")
+            rclass = int.from_bytes(wire[off + 2:off + 4], "big")
+            rdlen = int.from_bytes(wire[off + 8:off + 10], "big")
+            if rtype == 41:      # OPT
+                return rclass
+            off += 10 + rdlen
+            if off > end:
+                return None
+        return None
+    except Exception:
+        return None
 
 
 # 迭代解析起点：IANA 根服务器（复用 config 内置常量，避免重复定义）
@@ -440,6 +527,9 @@ class PlainDNSServer:
         """处理 TCP DNS 查询（RFC 1035 §4.2.2：2 字节长度前缀 + DNS 消息）"""
         peer = writer.get_extra_info('peername')
         client_ip = peer[0] if peer else "unknown"
+        # 小包立即发送：禁用 Nagle（DNS 报文仅几十字节，Linux 默认开启 Nagle
+        # 时单次 TCP 查询可能被 delay-ACK 拖慢数十毫秒）
+        enable_tcp_nodelay(writer)
         try:
             while True:
                 # 读取 2 字节长度前缀（带 30s 超时防慢速 Loris 攻击）
@@ -522,26 +612,52 @@ class PlainDNSServer:
         start_time = asyncio.get_event_loop().time()
 
         try:
-            # 解析 DNS 查询
-            query = dns.message.from_wire(data)
-            if not query.question:
-                # RFC 1035：QDCOUNT=0 的查询应回 FORMERR，而非静默丢弃
-                #（静默丢弃会让 TCP 客户端在已建立连接上一直等）
-                response = dns.message.make_response(query)
-                response.set_rcode(dns.rcode.FORMERR)
-                return response.to_wire()
+            # 轻量解析：只取 header/question/OPT（实测 ~20µs；完整
+            # dns.message.from_wire 约 55µs）。缓存命中路径完全不需要 Message，
+            # 只有要构造响应或走上游的分支才惰性解析完整查询。
+            fields = parse_query_fields(data)
 
-            question = query.question[0]
-            qname = str(question.name).rstrip(".")
-            qtype_str = dns.rdatatype.to_text(question.rdtype)
+            _q_cache = []
+
+            def _query():
+                """惰性构造完整查询 Message（仅 miss / 错误路径需要）"""
+                if not _q_cache:
+                    _q_cache.append(dns.message.from_wire(data))
+                return _q_cache[0]
+
+            if fields is None:
+                # 非常规/畸形包：回退完整解析，保持原有异常语义
+                query = dns.message.from_wire(data)
+                if not query.question:
+                    # RFC 1035：QDCOUNT=0 的查询应回 FORMERR，而非静默丢弃
+                    #（静默丢弃会让 TCP 客户端在已建立连接上一直等）
+                    response = dns.message.make_response(query)
+                    response.set_rcode(dns.rcode.FORMERR)
+                    return response.to_wire()
+                question = query.question[0]
+                qid = query.id
+                qname_obj = question.name
+                rdtype = question.rdtype
+                rdclass = question.rdclass
+                do_bit = bool(query.edns >= 0 and (query.ednsflags & dns.flags.DO))
+                cd_bit = bool(query.flags & dns.flags.CD)
+            else:
+                qid = fields.qid
+                qname_obj = fields.qname
+                rdtype = fields.rdtype
+                rdclass = fields.rdclass
+                do_bit = fields.do_bit
+                cd_bit = fields.cd_bit
+
+            qname = str(qname_obj).rstrip(".")
+            qtype_str = dns.rdatatype.to_text(rdtype)
             # 缓存键含 DO/CD 维度：不同 DNSSEC 需求的查询不应互相命中
-            cache_key = self._make_cache_key(question, query)
+            cache_key = (qname_obj, rdtype, rdclass, do_bit, cd_bit)
 
             # 0. 检查自定义 hosts 映射（最高优先级）
             custom_ips = self.filter_engine.get_custom_hosts_ips(qname)
             if custom_ips:
-                response = dns.message.make_response(query)
-                rdtype = question.rdtype
+                response = dns.message.make_response(_query())
                 matched = False
                 for ip, ip_rdtype in custom_ips:
                     if rdtype == dns.rdatatype.A and ip_rdtype == dns.rdatatype.AAAA:
@@ -551,23 +667,27 @@ class PlainDNSServer:
                     if rdtype == dns.rdatatype.A and ip_rdtype == dns.rdatatype.A:
                         if not response.answer or response.answer[0].rdtype != dns.rdatatype.A:
                             response.answer.append(
-                                dns.rrset.RRset(question.name, question.rdclass, dns.rdatatype.A)
+                                dns.rrset.RRset(qname_obj, rdclass, dns.rdatatype.A)
                             )
                         response.answer[-1].add(dns.rdtypes.IN.A.A(dns.rdataclass.IN, dns.rdatatype.A, ip), ttl=3600)
                         matched = True
                     elif rdtype == dns.rdatatype.AAAA and ip_rdtype == dns.rdatatype.AAAA:
                         if not response.answer or response.answer[0].rdtype != dns.rdatatype.AAAA:
                             response.answer.append(
-                                dns.rrset.RRset(question.name, question.rdclass, dns.rdatatype.AAAA)
+                                dns.rrset.RRset(qname_obj, rdclass, dns.rdatatype.AAAA)
                             )
                         response.answer[-1].add(dns.rdtypes.IN.AAAA.AAAA(dns.rdataclass.IN, dns.rdatatype.AAAA, ip), ttl=3600)
                         matched = True
                 if matched:
                     response.set_rcode(dns.rcode.NOERROR)
+                    result_wire = None
                     if self.config.cache_enabled:
-                        await self.cache.set(cache_key, response)
-                    reorder_answer_aaaa_first(response)
-                    result_wire = response.to_wire()
+                        # set() 内部已做 AAAA 排序 + TTL 截断 + 序列化，
+                        # 成功时直接复用它的 wire（省一次 to_wire）
+                        result_wire = await self.cache.set(cache_key, response)
+                    if result_wire is None:
+                        reorder_answer_aaaa_first(response)
+                        result_wire = response.to_wire()
                     elapsed = asyncio.get_event_loop().time() - start_time
                     await self._log_query(client_ip, qname, qtype_str, elapsed, "custom_hosts", "")
                     return result_wire
@@ -589,7 +709,7 @@ class PlainDNSServer:
                     # 看起来像缓存完全没生效）。这里改用 (name, type, class)，
                     # 让 DO/CD 不同的查询共享同一条拦截缓存。
                     # 规则放宽后由 _sweep_cache_after_filter_load 按 blocked 标记清理。
-                    _block_key = (question.name, question.rdtype, question.rdclass)
+                    _block_key = (qname_obj, rdtype, rdclass)
                     # **先查缓存**（2026-10-30，关键修复）：
                     # 拦截结果原本会写进缓存，但 `cache.get` 在过滤分支**之后**，
                     # 被拦域名在这个分支就 return 了 —— 缓存永远读不到。
@@ -599,18 +719,16 @@ class PlainDNSServer:
                     # 浏览器并发时与纯迭代查询抢事件循环。
                     # 现在命中缓存的拦截条目直接秒回（与 AdGuard Home 同款行为）。
                     if self.config.cache_enabled:
-                        _hit = await self.cache.get(_block_key)
-                        if _hit is not None:
-                            import copy as _copy
-                            _hit = _copy.copy(_hit)
-                            reorder_answer_aaaa_first(_hit)
-                            _hit.id = query.id
+                        _hit_wire = await self.cache.get_wire(_block_key)
+                        if _hit_wire is not None:
+                            # 缓存 wire 已含剩余 TTL 与 AAAA 优先顺序，只需
+                            # 字节级回填查询 ID（旧实现还要 copy + 重排 + 序列化）
                             elapsed = asyncio.get_event_loop().time() - start_time
                             await self._log_query(
                                 client_ip, qname, qtype_str, elapsed,
                                 "cached", block_reason,
                             )
-                            return _hit.to_wire()
+                            return set_response_id(_hit_wire, qid)
                     # 拦截统一返回 NXDOMAIN + 合成 SOA（2026-10-30）：
                     # 原先 A/AAAA 被重写成 0.0.0.0 / ::（block_ip 机制），客户端会去连
                     # 这个假地址、连不上就无限重试——实测 data.bilibili.com 一次会话
@@ -621,28 +739,30 @@ class PlainDNSServer:
                     # block_ip / block_nxdomain 两个配置项随之废弃。
                     # 报文构造集中在 dns_utils.make_block_response，
                     # plain/DoH/DoT/DoQ 与 main 的缓存清扫必须完全一致。
-                    response = make_block_response(query, self.config)
+                    response = make_block_response(_query(), self.config)
+                    result_wire = None
                     if self.config.cache_enabled:
-                        await self.cache.set(
+                        # 复用 set() 内的序列化结果（拦截应答是高频重复构造的）
+                        result_wire = await self.cache.set(
                             _block_key, response,
                             response.rcode() == dns.rcode.NXDOMAIN,
                             blocked=True,
                         )
-                    reorder_answer_aaaa_first(response)
-                    result_wire = response.to_wire()
+                    if result_wire is None:
+                        reorder_answer_aaaa_first(response)
+                        result_wire = response.to_wire()
                     elapsed = asyncio.get_event_loop().time() - start_time
                     await self._log_query(client_ip, qname, qtype_str, elapsed, status, block_reason)
                     return result_wire
 
             # 2. 检查缓存
             if self.config.cache_enabled:
-                cached = await self.cache.get(cache_key)
-                if cached is not None:
-                    import copy
-                    cached = copy.copy(cached)
-                    reorder_answer_aaaa_first(cached)
-                    cached.id = query.id  # 修复DNS ID不匹配
-                    result_wire = cached.to_wire()
+                cached_wire = await self.cache.get_wire(cache_key)
+                if cached_wire is not None:
+                    # 缓存 wire 已含剩余 TTL、AAAA 优先顺序；只回填响应 ID。
+                    # 旧实现 = get()（克隆 Message）+ copy.copy + reorder +
+                    # to_wire()，单次命中约 140µs 纯 CPU，全部省掉。
+                    result_wire = set_response_id(cached_wire, qid)
                     elapsed = asyncio.get_event_loop().time() - start_time
                     await self._log_query(
                         client_ip, qname, qtype_str, elapsed, "cached", ""
@@ -654,12 +774,12 @@ class PlainDNSServer:
             #    DoH/DoT/DoQ 一起并行查询、按延迟优选，最快响应胜出。
             #    （用户要求的"根服务器查询作为上游供全部本地加密 DNS 服务使用"；
             #    DNSSEC 严格验证在迭代器内部完成，加密上游路径由 dnssec_wrapper 验证）
-            result_wire = await self.resolver_manager.resolve(data)
+            result_wire = await self.resolver_manager.resolve(data, query=_query())
             if result_wire is not None:
                 status = "resolved"
 
             if result_wire is None:
-                response = dns.message.make_response(query)
+                response = dns.message.make_response(_query())
                 response.set_rcode(dns.rcode.SERVFAIL)
                 result_wire = response.to_wire()
                 status = "error"
@@ -678,7 +798,7 @@ class PlainDNSServer:
                         data, result_wire
                     )
                     if not dnssec_ok and self.config.dnssec_drop_bogus:
-                        response = dns.message.make_response(query)
+                        response = dns.message.make_response(_query())
                         response.set_rcode(dns.rcode.SERVFAIL)
                         result_wire = response.to_wire()
                         status = "dnssec_bogus"
@@ -687,32 +807,49 @@ class PlainDNSServer:
                 else:
                     status = "resolved"
 
-                # 缓存结果（status 已不再包含旧架构的 "iterative" 值）
-                if self.config.cache_enabled and status == "resolved" and result_wire is not None:
+                # 上游成功：**只解析一次**响应，缓存写入 / AAAA 排序 / ID 回填
+                # 共用同一个 Message。旧实现此后还会再 from_wire 两次（
+                # sort_dns_response_wire 一次、ID 重写一次），实测每条响应多花
+                # 约 370µs 纯 CPU，且全在事件循环线程上。
+                if status == "resolved" and result_wire is not None:
+                    response_msg = None
                     try:
                         response_msg = dns.message.from_wire(result_wire)
-                        reorder_answer_aaaa_first(response_msg)
-                        is_negative = self._is_negative_response(response_msg)
-                        await self.cache.set(cache_key, response_msg, is_negative)
                     except Exception as e:
-                        logger.debug("Plain DNS 缓存写入异常: %s", e)
+                        logger.debug("Plain DNS 上游响应解析异常: %s", e)
+                    if response_msg is not None:
+                        try:
+                            reorder_answer_aaaa_first(response_msg)
+                            # 上游直连路径的响应 ID 可能与查询不一致：DoH（RFC 8484）
+                            # 与 DoQ（RFC 9250）上游按协议要求用 ID=0 发起查询，其响应
+                            # ID 会被原样透传给客户端。若客户端校验 ID（dig、DoT/DoQ
+                            # 前端），会丢弃该响应并等待超时，表现为查询卡顿，故在返回
+                            # 前统一重写为查询 ID（对 make_response 生成的响应幂等）。
+                            if response_msg.id != qid:
+                                response_msg.id = qid
+                            if self.config.cache_enabled:
+                                is_negative = self._is_negative_response(response_msg)
+                                cached_wire = await self.cache.set(
+                                    cache_key, response_msg, is_negative)
+                                # 缓存写入成功时 set() 已把 TTL 截断到缓存寿命并
+                                # 序列化；直接复用这份 wire（省一次 to_wire）
+                                result_wire = (cached_wire if cached_wire is not None
+                                               else response_msg.to_wire())
+                            else:
+                                result_wire = response_msg.to_wire()
+                        except Exception as e:
+                            logger.debug("Plain DNS 上游响应处理异常: %s", e)
 
             elapsed = asyncio.get_event_loop().time() - start_time
             await self._log_query(client_ip, qname, qtype_str, elapsed, status, block_reason)
-            result_wire = sort_dns_response_wire(result_wire)
             # 上游直连路径的响应 ID 可能与查询不一致：DoH（RFC 8484）与 DoQ
             # （RFC 9250）上游按协议要求用 ID=0 发起查询，其响应 ID 会被原样
             # 透传给客户端。若客户端校验 ID（dig、DoT/DoQ 前端），会丢弃该响应
             # 并等待超时，表现为查询卡顿，故在返回前统一重写为查询 ID。
-            # 对 make_response(query) 生成的响应（ID 本已正确）是幂等的。
+            # 字节级改写（不解析/不重序列化），对 make_response(query) 生成的
+            # 响应是幂等的；解析失败的上游响应也照样修正 ID。
             if result_wire:
-                try:
-                    _resp = dns.message.from_wire(result_wire)
-                    if _resp.id != query.id:
-                        _resp.id = query.id
-                        result_wire = _resp.to_wire()
-                except Exception as e:
-                    logger.debug("Plain DNS 响应 ID 重写异常: %s", e)
+                result_wire = set_response_id(result_wire, qid)
             return result_wire
 
         except dns.exception.DNSException as e:
@@ -779,7 +916,33 @@ class PlainDNSServer:
 
         无 EDNS0 的客户端一律 512 字节；有 EDNS0 时取声明值的下界 512、
         上界 MAX_UDP_SIZE（1232，避免路径 MTU 分片）。
+
+        2026-11 优化：旧实现无条件 ``dns.message.from_wire(query_wire)``
+        （实测 ~55µs/次，位于每条 UDP 响应的热路径上）。现在先做两段
+        零解析快速判定：
+          1. header 的 ARCOUNT == 0 → 一定没有 OPT，直接 512；
+          2. 仅在 "answer/authority 都是 0 条"（普通查询的常态）时，
+             手工跳过 question 后读第一条 RR 的类型/class 取 payload，
+             完全不构造 dns.message；
+        任何异常/不认识的形态都回退到原来的 from_wire 完整解析，
+        返回值语义与旧实现完全一致。
         """
+        try:
+            n = len(query_wire)
+            if n >= 12:
+                qd = int.from_bytes(query_wire[4:6], "big")
+                an = int.from_bytes(query_wire[6:8], "big")
+                ns = int.from_bytes(query_wire[8:10], "big")
+                ar = int.from_bytes(query_wire[10:12], "big")
+                if ar == 0:
+                    return 512
+                if an == 0 and ns == 0:
+                    payload = _scan_single_opt_payload(query_wire, qd, ar)
+                    if payload is not None:
+                        size = payload if payload >= 512 else 512
+                        return min(size, MAX_UDP_SIZE)
+        except Exception:
+            pass
         try:
             query = dns.message.from_wire(query_wire)
         except Exception:
@@ -1768,6 +1931,10 @@ class IterativeResolver:
         # 本跳 v6 失败计数：达到阈值后只在本跳跳过剩余 v6 候选
         # （按跳/按域名降级，不影响其它域名）
         _hop_v6_fail = 0
+        # DEBUG 未开启时跳过调试参数的构造：下面每条 logger.debug 的实参
+        # （_safe_qname / dns.rcode.to_text 等）在调用前就会被求值，即使日志
+        # 不会输出。迭代每跳、每个响应都会触发，实测约占单次解析 30-60µs。
+        _dbg = logger.isEnabledFor(logging.DEBUG)
 
         def _launch() -> None:
             """把「在飞」协程补满 max_parallel（首次即同时发出 2 个）"""
@@ -1786,8 +1953,9 @@ class IterativeResolver:
                 )
                 tasks[task] = ip
                 started[task] = time.monotonic()
-                logger.debug("迭代查询: %s 并发发出 %s（在飞 %d/%d）",
-                             _safe_qname(qname), ip, len(tasks), max_parallel)
+                if _dbg:
+                    logger.debug("迭代查询: %s 并发发出 %s（在飞 %d/%d）",
+                                 _safe_qname(qname), ip, len(tasks), max_parallel)
 
         try:
             _launch()
@@ -1866,11 +2034,12 @@ class IterativeResolver:
                                     _fam_bad and self._looks_fake(resp))
                         except Exception:
                             pass
-                        logger.debug(
-                            "迭代查询: %s 响应 %s (rcode=%s, answer=%d, authority=%d)",
-                            ip, _safe_qname(qname), dns.rcode.to_text(resp.rcode()),
-                            len(resp.answer), len(resp.authority),
-                        )
+                        if _dbg:
+                            logger.debug(
+                                "迭代查询: %s 响应 %s (rcode=%s, answer=%d, authority=%d)",
+                                ip, _safe_qname(qname), dns.rcode.to_text(resp.rcode()),
+                                len(resp.answer), len(resp.authority),
+                            )
                         return resp
                     self._record_server_health(ip, None)
                     logger.debug("迭代查询: %s 查询 %s 超时/失败，补发下一台",
@@ -1957,7 +2126,7 @@ class IterativeResolver:
             if rcode not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
                 return False
             try:
-                qn = dns.name.from_text(qname)
+                qn = _cached_name(qname)
             except Exception:
                 return False
             for rrset in resp.answer:
@@ -2419,18 +2588,21 @@ class IterativeResolver:
                      and not started_from_cache
                      and qtype != dns.rdatatype.DS)
         current_zone = dns.name.root
+        # DEBUG 未开启时不构造每跳的调试参数（qname 清洗 + rdtype 文本化）
+        _dbg = logger.isEnabledFor(logging.DEBUG)
         for _hop in range(self.max_depth - depth):
             # A2（已降级 debug）：每跳过程日志——需查看时设 DEBUG 级
-            logger.debug("迭代解析 [跳%d/%d]: %s %s 候选服务器 %d 台%s",
-                         _hop + 1, self.max_depth, _safe_qname(qname),
-                         dns.rdatatype.to_text(qtype), len(servers),
-                         "（缓存区权威）" if started_from_cache else "")
+            if _dbg:
+                logger.debug("迭代解析 [跳%d/%d]: %s %s 候选服务器 %d 台%s",
+                             _hop + 1, self.max_depth, _safe_qname(qname),
+                             dns.rdatatype.to_text(qtype), len(servers),
+                             "（缓存区权威）" if started_from_cache else "")
             # 本跳实际查询的名字/类型：最小化时向当前区只问「下一级名字」，
             # 且中间级用 NS 查询（到最终名才用原 qtype）。
             _q_name, _q_type = qname, qtype
             if _minimize:
                 try:
-                    _nc = self._next_closer_name(dns.name.from_text(qname), current_zone)
+                    _nc = self._next_closer_name(_cached_name(qname), current_zone)
                     if str(_nc).rstrip(".").lower() != qname.rstrip(".").lower():
                         _q_name = str(_nc).rstrip(".")
                         _q_type = dns.rdatatype.NS
@@ -2511,14 +2683,14 @@ class IterativeResolver:
             # （日志每 60 秒两条 WARNING，NS 查询永远失败）。
             # 只有 owner == 当前 qname（CNAME 跟随后的目标）才算完成；
             # 祖先 NS 属于 referral 信息，应继续走下钻/NODATA 分支。
-            _answer_owner = dns.name.from_text(qname)
+            _answer_owner = _cached_name(qname)
             if any(rrset.rdtype == qtype and rrset.name == _answer_owner
                    for rrset in response.answer):
                 try:
                     if response.question and \
                        str(response.question[0].name).rstrip(".") != original_qname.rstrip("."):
                         response.question = [dns.rrset.RRset(
-                            dns.name.from_text(original_qname),
+                            _cached_name(original_qname),
                             response.question[0].rdclass, response.question[0].rdtype,
                         )]
                     # 保存 CNAME 链所有目标与中间跳响应，供上层 owner 校验与验签
@@ -2627,7 +2799,7 @@ class IterativeResolver:
                 # 可以把解析器引到无关区（缓存投毒/解析劫持）。旧实现只对
                 # “写入缓存”做了校验，但仍然会直接使用这些服务器。
                 try:
-                    if not dns.name.from_text(qname).is_subdomain(_zone):
+                    if not _cached_name(qname).is_subdomain(_zone):
                         logger.debug(
                             "拒绝越界 referral: zone=%s qname=%s",
                             _safe_qname(str(_zone)), _safe_qname(qname))
@@ -2664,7 +2836,7 @@ class IterativeResolver:
             不可达，_iterate 会清空缓存并回退到根，功能不降级。
         """
         try:
-            name = dns.name.from_text(qname)
+            name = _cached_name(qname)
         except Exception:
             return None
         if qtype == dns.rdatatype.DS:
@@ -2719,7 +2891,7 @@ class IterativeResolver:
             if zone_name is None or zone_name == dns.name.root:
                 return
             try:
-                if not dns.name.from_text(qname).is_subdomain(zone_name):
+                if not _cached_name(qname).is_subdomain(zone_name):
                     logger.debug(
                         "拒绝缓存非 qname 祖先区的 referral: %s（查询 %s）",
                         _safe_qname(str(zone_name)), _safe_qname(qname),
@@ -2823,7 +2995,7 @@ class IterativeResolver:
         DNSSEC 链验证的唯一缓存现在在 dnssec.py，因此这里一并作废。
         """
         try:
-            name = dns.name.from_text(qname)
+            name = _cached_name(qname)
         except Exception:
             return
         try:
@@ -3591,7 +3763,7 @@ class IterativeResolver:
                 # 数据绕过 DNSSEC（dnssec-failed.org 这类必须仍被丢弃）。
                 try:
                     _has_ds = await self._dnssec._zone_has_ds(
-                        dns.name.from_text(qname))
+                        _cached_name(qname))
                 except Exception:
                     _has_ds = None
                 if _has_ds is not True:

@@ -1,14 +1,23 @@
-dnspython>=2.3.0
+# 版本下限 = 2026-11-27 在 Python 3.13.2 (Windows) 上通过全部回归的实测版本。
+# 更高的版本（dnspython 2.9.2 / aioquic 1.9.2）需要另行做端到端回归后再放宽；
+# 本机当前无外网，未能在线升级验证。
+dnspython>=2.8.0
 # DNSSEC 数学验签后端：dnspython 的 dns.dnssec.validate() 没有它会在运行期抛
 # ImportError（旧代码把这个异常吞掉 → 所有 DS/DNSKEY 链验证返回 None →
 # 严格模式把“无法证明”误判成“签名被剥离”）。必须显式安装。
-cryptography>=41.0.0
-httpx>=0.24.0
-aiohttp>=3.8.0
+cryptography>=50.0.0
+# 上游 DoH（HTTP/2，ALPN=h2；sni_hostname 直连 IP 需要较新的 httpcore）
+httpx>=0.28.0
+httpx[http2]
+# 本地 DoH 前端（aiohttp 站点）
+aiohttp>=3.9.0
+# ECH DoH 的 HTTP/2 帧：crypto/resolvers/ech_doh.py 直接使用 h2 库驱动帧，
+# 不再手写 HTTP/1.1 请求（项目策略禁用 HTTP/1.1）
+h2>=4.1.0
 pyyaml>=6.0
 psutil>=5.8.0
-aioquic>=0.9.0
-httpx[http2]
+# DoQ 上游 + 本地 DoQ 服务（aioquic 1.x 起要求 pylsqpack >= 1.1）
+aioquic>=1.3.0
 certifi
 # ARP 嗅探（可选）：安装后实时抓包检测 ARP 攻击，大幅提升检测速度
 # Windows 需要额外安装 Npcap: https://npcap.com/#download

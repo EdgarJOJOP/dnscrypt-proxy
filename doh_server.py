@@ -90,6 +90,8 @@ from dns_utils import (
     reorder_answer_aaaa_first,
     sort_dns_response_wire,
     make_block_response,
+    set_response_id,
+    parse_query_message,
 )
 
 logger = logging.getLogger("dns-proxy.doh-server")
@@ -1472,7 +1474,7 @@ class DoHServer:
         }
 
         try:
-            query = dns.message.from_wire(wire_data)
+            query = parse_query_message(wire_data)
             if not query.question:
                 return {**result, "Comment": "无效的 DNS 查询"}
 
@@ -1546,7 +1548,7 @@ class DoHServer:
                     return self._dns_response_to_json(cached, query)
 
             # 3. 上游解析
-            result_wire = await self.resolver_manager.resolve(wire_data)
+            result_wire = await self.resolver_manager.resolve(wire_data, query=query)
 
             if result_wire is None:
                 result["Status"] = 2  # SERVFAIL
@@ -1723,8 +1725,9 @@ class DoHServer:
         start_time = asyncio.get_event_loop().time()
 
         try:
-            # 解析 DNS 查询
-            query = dns.message.from_wire(wire_data)
+            # 轻量解析：只构造 header/question/OPT 的最小 Message（~28µs，
+            # from_wire 约 60µs），前端其余代码与语义不变。
+            query = parse_query_message(wire_data)
             if not query.question:
                 return web.Response(status=400, text="无效的 DNS 查询")
 
@@ -1787,11 +1790,9 @@ class DoHServer:
                     # 并**先查缓存**，命中直接返回，避免每次重新构造/写缓存。
                     _block_key = (question.name, question.rdtype, question.rdclass)
                     if self.config.cache_enabled:
-                        _hit = await self.cache.get(_block_key)
-                        if _hit is not None:
-                            import copy as _copy
-                            _hit = _copy.copy(_hit)
-                            _hit.id = query.id
+                        _hit_wire = await self.cache.get_wire(_block_key)
+                        if _hit_wire is not None:
+                            # 缓存 wire 已含剩余 TTL 与顺序，只需回填 ID
                             elapsed = asyncio.get_event_loop().time() - start_time
                             await self._log_query(
                                 client_ip, qname,
@@ -1799,20 +1800,24 @@ class DoHServer:
                                 elapsed, "cached", upstream, block_reason
                             )
                             return self._make_response(
-                                _hit.to_wire(), response_format, query=query)
+                                set_response_id(_hit_wire, query.id),
+                                response_format, query=query)
                     # 拦截统一返回 NXDOMAIN（2026-10-30，详见 plain_dns_server 注释）：
                     # block_ip / block_nxdomain 已废弃，不再重写 0.0.0.0 / ::
                     # 统一由 dns_utils.make_block_response 构造 NXDOMAIN + SOA：
                     # 四个前端必须完全一致，详见该函数文档。
                     response = make_block_response(query, self.config)
-                    response_wire = response.to_wire()
-                    # 缓存拦截结果（blocked=True 打标，供规则放宽后反向清理）
+                    response_wire = None
+                    # 缓存拦截结果（blocked=True 打标，供规则放宽后反向清理）；
+                    # set() 返回的 wire 直接复用（省一次 to_wire）
                     if self.config.cache_enabled:
-                        await self.cache.set(
+                        response_wire = await self.cache.set(
                             _block_key, response,
                             response.rcode() == dns.rcode.NXDOMAIN,
                             blocked=True,
                         )
+                    if response_wire is None:
+                        response_wire = response.to_wire()
                     elapsed = asyncio.get_event_loop().time() - start_time
                     await self._log_query(
                         client_ip, qname, QTYPE_NAMES.get(question.rdtype, str(question.rdtype)),
@@ -1821,24 +1826,22 @@ class DoHServer:
                     return self._make_response(response_wire, response_format, query=query)
 
             # 2. 检查缓存
-            cached_response = None
             if self.config.cache_enabled:
-                cached_response = await self.cache.get(cache_key)
-
-            if cached_response is not None:
-                cached_response.id = query.id  # 修复DNS ID不匹配
-                # AAAA 优先于 A 排序
-                reorder_answer_aaaa_first(cached_response)
-                response_wire = cached_response.to_wire()
-                status = "cached"
-                elapsed = asyncio.get_event_loop().time() - start_time
-                await self._log_query(
-                    client_ip, qname, qtype, elapsed, status, "", ""
-                )
-                return self._make_response(response_wire, response_format, query=query)
+                cached_wire = await self.cache.get_wire(cache_key)
+                if cached_wire is not None:
+                    # 缓存 wire 已含剩余 TTL 与 AAAA 优先顺序；只回填响应 ID
+                    # （旧实现 get() 克隆 Message + reorder + to_wire ~140µs）
+                    status = "cached"
+                    elapsed = asyncio.get_event_loop().time() - start_time
+                    await self._log_query(
+                        client_ip, qname, qtype, elapsed, status, "", ""
+                    )
+                    return self._make_response(
+                        set_response_id(cached_wire, query.id),
+                        response_format, query=query)
 
             # 3. 通过上游解析器并行查询（自动添加 DNSSEC DO 位）
-            result_wire = await self.resolver_manager.resolve(wire_data)
+            result_wire = await self.resolver_manager.resolve(wire_data, query=query)
 
             if result_wire is None:
                 # 所有上游都失败
@@ -1868,51 +1871,46 @@ class DoHServer:
                     else:
                         response_wire = result_wire
                         status = "resolved"
-                        # 缓存结果
-                        if self.config.cache_enabled:
-                            try:
-                                response_msg = dns.message.from_wire(result_wire)
-                                # AAAA 优先于 A 排序（确保缓存中数据顺序一致）
-                                reorder_answer_aaaa_first(response_msg)
-                                is_negative = self._is_negative_response(response_msg)
-                                await self.cache.set(cache_key, response_msg, is_negative)
-                            except Exception as e:
-                                logger.debug("DoH 缓存写入异常: %s", e)
                 else:
                     response_wire = result_wire
                     status = "resolved"
-                    # 缓存结果
-                    if self.config.cache_enabled:
-                        try:
-                            response_msg = dns.message.from_wire(result_wire)
-                            # AAAA 优先于 A 排序（确保缓存中数据顺序一致）
-                            reorder_answer_aaaa_first(response_msg)
+
+                # 上游成功：**只解析一次**响应，缓存写入 / AAAA 排序 / ID 回填
+                # 共用同一个 Message。旧实现这里解析一次、sort_dns_response_wire
+                # 再解析一次、ID 重写再解析一次——每条响应多花约 370µs 纯 CPU。
+                if status == "resolved" and response_wire is not None:
+                    try:
+                        response_msg = dns.message.from_wire(response_wire)
+                        # AAAA 优先于 A 排序（确保缓存与回包顺序一致）
+                        reorder_answer_aaaa_first(response_msg)
+                        # 上游直连路径的响应 ID 可能与查询不一致（DoH/DoQ 上游
+                        # 按协议用 ID=0 提问），返回前统一回填为查询 ID。
+                        if response_msg.id != query.id:
+                            response_msg.id = query.id
+                        if self.config.cache_enabled:
                             is_negative = self._is_negative_response(response_msg)
-                            await self.cache.set(cache_key, response_msg, is_negative)
-                        except Exception as e:
-                            logger.debug("DoH 缓存写入异常: %s", e)
+                            cached_wire = await self.cache.set(
+                                cache_key, response_msg, is_negative)
+                            # 复用 set() 内已截断 TTL 并序列化的 wire
+                            response_wire = (cached_wire if cached_wire is not None
+                                             else response_msg.to_wire())
+                        else:
+                            response_wire = response_msg.to_wire()
+                    except Exception as e:
+                        logger.debug("DoH 上游响应处理异常: %s", e)
 
             elapsed = asyncio.get_event_loop().time() - start_time
             await self._log_query(
                 client_ip, qname, qtype, elapsed, status, upstream, block_reason
             )
 
-            # AAAA 优先于 A 排序（仅对成功解析的上游响应）
-            if response_wire is not None and status == "resolved":
-                response_wire = sort_dns_response_wire(response_wire)
-
             # 上游直连路径的响应 ID 可能与查询不一致：DoH（RFC 8484）与 DoQ
             # （RFC 9250）上游按协议要求用 ID=0 发起查询，其响应 ID 会被原样
-            # 透传给客户端，故在返回前统一重写为查询 ID。对 make_response(query)
-            # 生成的响应（ID 本已正确）是幂等的。
+            # 透传给客户端，故在返回前统一重写为查询 ID。
+            # 字节级改写（不解析/不重序列化），对 make_response(query) 生成的
+            # 响应是幂等的；解析失败的上游响应也照样修正 ID。
             if response_wire:
-                try:
-                    _resp = dns.message.from_wire(response_wire)
-                    if _resp.id != query.id:
-                        _resp.id = query.id
-                        response_wire = _resp.to_wire()
-                except Exception as e:
-                    logger.debug("DoH 响应 ID 重写异常: %s", e)
+                response_wire = set_response_id(response_wire, query.id)
 
             return self._make_response(response_wire, response_format, query=query)
 

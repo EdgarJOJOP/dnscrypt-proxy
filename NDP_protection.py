@@ -1,4 +1,4 @@
-﻿"""
+"""
 NDP 防护模块 — IPv6 邻居发现协议 (NDP) 欺骗防护（多接口并行版）
 =============================================================
 IPv6 没有 ARP，替代者是 NDP（Neighbor Discovery Protocol, RFC 4861）。
@@ -35,6 +35,7 @@ import struct
 import asyncio
 import logging
 import random
+import secrets
 import locale
 import ipaddress
 from typing import Optional, List, Tuple, Dict, Callable, Any
@@ -3543,8 +3544,9 @@ class NDPProtection:
         与 _on_ndp_packet_sync 的 startswith("020000") 防环路一致），
         比全零 MAC 更具欺骗性，能更有效毒化攻击者的 NDP 邻居缓存。
         """
-        import random
-        suffix = random.randint(1, 0xFFFFFF)
+        # 真随机（操作系统 CSPRNG）：毒化 MAC 后缀不可预测，避免攻击者
+        # 提前识别/规避我们的反制 MAC。
+        suffix = 1 + secrets.randbelow(0xFFFFFF)
         return f"02:00:00:{suffix >> 16:02X}:{(suffix >> 8) & 0xFF:02X}:{suffix & 0xFF:02X}"
 
     def _trim_threat_events(self):

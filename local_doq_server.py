@@ -38,6 +38,8 @@ from dns_utils import (
     reorder_answer_aaaa_first,
     sort_dns_response_wire,
     make_block_response,
+    set_response_id,
+    parse_query_message,
 )
 
 logger = logging.getLogger("dns-proxy.local-doq")
@@ -563,7 +565,8 @@ class LocalDoQServer:
         status = "ok"
 
         try:
-            query = dns.message.from_wire(wire_data)
+            # 轻量解析：只构造 header/question/OPT 的最小 Message（~28µs）
+            query = parse_query_message(wire_data)
             if not query.question:
                 return None
 
@@ -600,12 +603,14 @@ class LocalDoQServer:
                         matched = True
                 if matched:
                     response.set_rcode(dns.rcode.NOERROR)
-                    # AAAA 优先于 A 排序
-                    reorder_answer_aaaa_first(response)
-                    response_wire = response.to_wire()
                     status = "custom_hosts"
+                    response_wire = None
                     if self.config.cache_enabled:
-                        await self.cache.set(cache_key, response)
+                        # set() 内已完成排序/截断/序列化，复用其 wire
+                        response_wire = await self.cache.set(cache_key, response)
+                    if response_wire is None:
+                        reorder_answer_aaaa_first(response)
+                        response_wire = response.to_wire()
                     await self._log_query(client_ip, qname, qtype_name, status, block_reason)
                     return response_wire
 
@@ -622,46 +627,39 @@ class LocalDoQServer:
                     # 并**先查缓存**，命中直接返回。
                     _block_key = (question.name, question.rdtype, question.rdclass)
                     if self.config.cache_enabled:
-                        _hit = await self.cache.get(_block_key)
-                        if _hit is not None:
-                            import copy as _copy
-                            _hit = _copy.copy(_hit)
-                            _hit.id = query.id
+                        _hit_wire = await self.cache.get_wire(_block_key)
+                        if _hit_wire is not None:
                             await self._log_query(
                                 client_ip, qname, qtype_name, "cached", block_reason)
-                            return _hit.to_wire()
+                            return set_response_id(_hit_wire, query.id)
                     # 拦截统一返回 NXDOMAIN + 合成 SOA（2026-10-30，
                     # 详见 dns_utils.make_block_response 文档）
                     response = make_block_response(query, self.config)
-                    response_wire = response.to_wire()
+                    response_wire = None
                     # 拦截占位打标（blocked=True）：规则放宽后由
                     # _sweep_cache_after_filter_load 反向清理，避免旧拦截缓存
                     # 把客户端挡到 TTL 到期
                     if self.config.cache_enabled:
-                        await self.cache.set(
+                        response_wire = await self.cache.set(
                             _block_key, response,
                             response.rcode() == dns.rcode.NXDOMAIN,
                             blocked=True,
                         )
+                    if response_wire is None:
+                        response_wire = response.to_wire()
                     await self._log_query(client_ip, qname, qtype_name, status, block_reason)
                     return response_wire
 
             # 2. 缓存
             if self.config.cache_enabled:
-                cached = await self.cache.get(cache_key)
-                if cached is not None:
-                    import copy
-                    cached = copy.copy(cached)
-                    cached.id = query.id
-                    # AAAA 优先于 A 排序
-                    reorder_answer_aaaa_first(cached)
-                    response_wire = cached.to_wire()
+                cached_wire = await self.cache.get_wire(cache_key)
+                if cached_wire is not None:
                     status = "cached"
                     await self._log_query(client_ip, qname, qtype_name, status, "")
-                    return response_wire
+                    return set_response_id(cached_wire, query.id)
 
             # 3. 上游解析
-            result_wire = await self.resolver_manager.resolve(wire_data)
+            result_wire = await self.resolver_manager.resolve(wire_data, query=query)
             if result_wire is None:
                 response = dns.message.make_response(query)
                 response.set_rcode(dns.rcode.SERVFAIL)
@@ -691,30 +689,26 @@ class LocalDoQServer:
                         response_msg = dns.message.from_wire(result_wire)
                         # AAAA 优先于 A 排序（确保缓存中数据顺序一致）
                         reorder_answer_aaaa_first(response_msg)
+                        if response_msg.id != query.id:
+                            response_msg.id = query.id
                         is_negative = self._is_negative_response(response_msg)
-                        await self.cache.set(cache_key, response_msg, is_negative)
+                        cached_wire = await self.cache.set(
+                            cache_key, response_msg, is_negative)
+                        response_wire = (cached_wire if cached_wire is not None
+                                         else response_msg.to_wire())
                     except Exception as e:
                         logger.debug("DoQ 缓存写入异常: %s", e)
 
             await self._log_query(client_ip, qname, qtype_name, status, block_reason)
 
-            # AAAA 优先于 A 排序（仅对成功解析的上游响应）
-            if response_wire is not None and status == "resolved":
-                response_wire = sort_dns_response_wire(response_wire)
-
             # 上游直连路径的响应 ID 可能与查询不一致：DoH（RFC 8484）与 DoQ
             # （RFC 9250）上游按协议要求用 ID=0 发起查询，其响应 ID 会被原样
             # 透传给客户端。DoQ 客户端校验 ID，收到不一致的 ID 会丢弃响应并
             # 等待超时（表现为查询卡顿），故在返回前统一重写为查询 ID。
-            # 对 make_response(query) 生成的响应（ID 本已正确）是幂等的。
+            # 字节级改写（不解析/不重序列化），对 make_response(query) 生成的
+            # 响应是幂等的；解析失败的上游响应也照样修正 ID。
             if response_wire:
-                try:
-                    _resp = dns.message.from_wire(response_wire)
-                    if _resp.id != query.id:
-                        _resp.id = query.id
-                        response_wire = _resp.to_wire()
-                except Exception as e:
-                    logger.debug("DoQ 响应 ID 重写异常: %s", e)
+                response_wire = set_response_id(response_wire, query.id)
 
             return response_wire
 
