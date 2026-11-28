@@ -81,6 +81,17 @@ DNSSEC 永远判不出来。
 若只有一族是真的，就用本 ContextVar 让该域名的**每一跳**优先走那一族
 （该跳没有可用地址时自动回退全族，保证可用性不降级）。
 asyncio 每个 Task 独立 context，域名之间互不影响。
+
+2026-11-28 实测修正（避免把历史结论当默认事实）：
+  本机（运行 main.py 的同一台机器）对 13 台根 × IPv4/IPv6 共 26 个地址
+  逐个测过：两族的根都能对随机不存在 TLD 返回「根 DNSKEY 可验签、且
+  区间覆盖该名字」的 NSEC，且根 NS TTL 恒为 518400（连测 3 次不递减，
+  排除缓存型镜像）。也就是说**两族都能提供完整根区签名证明**，
+  不存在「IPv4 一定被代答」的默认事实。
+  中国大陆的 IPv4 方向确实常见运营商镜像/透明转发，但转发型镜像返回的
+  仍是真根的签名数据，DNSSEC 层与真根等价；能被本程序剔除的是**无法
+  现场生成根区否定证明的缓存型镜像**。所以这里只按实测结论决定族偏好，
+  绝不预设「IPv4 必为镜像」。
 """
 
 
@@ -90,10 +101,25 @@ _CHAIN_ONLY_CTX: contextvars.ContextVar = contextvars.ContextVar(
 """DNSSEC 链查询（DS/DNSKEY/NS）是否强制只用真族。
 
 `iterative.ipv4_verify=corroborate` 只对“解析答案”做真族交叉印证；如果
-链验证的 DS/DNSKEY 查询在真族超时/无地址时回退到 IPv4 镜像，就会拿镜像
-数据去验签——镜像可能剥离 DNSSEC，等于让被代答的族参与验证。
+链验证的 DS/DNSKEY 查询在真族超时/无地址时回退到**已判定为镜像的族**，
+就会拿镜像数据去验签——镜像可能剥离 DNSSEC，等于让被代答的族参与验证。
 本标记为 True 时 `_iterate` 的族回退被禁用：真族不可用 → 链查询失败
 （dnssec.py 判 indeterminate/bogus），绝不用镜像族的应答。
+注意：这里说的是「实测判定为镜像的族」，不是「IPv4 一定镜像」——
+两族都通过根区否定证明鉴别时（本机 2026-11-28 实测即是），该标记不会生效。
+"""
+
+
+_DS_PREFETCH_CTX: contextvars.ContextVar = contextvars.ContextVar(
+    "iterative_ds_prefetch", default=False
+)
+"""当前迭代是否处于「DS 预取」子任务中（防止预取级联）。
+
+`_iterate` 在拿到「最终委托点」的 referral 时，会在后台预取该区的 DS
+（DS 由父区权威回答，与随后发往子区权威的 A/AAAA 完全独立）。预取任务
+自身也会走 `_iterate(zone, DS)`，若不做标记，它拿到 referral 时又会触发
+下一级预取，形成链式放大。本标记为 True 时 `_maybe_prefetch_zone_ds`
+直接返回。
 """
 
 
@@ -1394,8 +1420,9 @@ class IterativeResolver:
         if self._family_policy != "auto":
             logger.warning(
                 "迭代地址族策略: iterative.family=%s → 强制只用 IPv%s"
-                "（自动族判定不再改变该选择；IPv4 镜像链路上 DNSSEC 通常不可"
-                "验证，可用 iterative.ipv4_verify=corroborate 做交叉印证）",
+                "（自动族判定不再改变该选择；若该族被判定为镜像族，"
+                "DNSSEC 通常不可验证，可用 iterative.ipv4_verify=corroborate "
+                "做交叉印证）",
                 self._family_policy, self._preferred_family)
         if self._ipv4_verify != "strict":
             logger.warning(
@@ -1493,6 +1520,22 @@ class IterativeResolver:
     def stats(self) -> Dict[str, Any]:
         return dict(self._stats)
 
+    def _has_genuine_family(self) -> bool:
+        """当前是否还有**能提供根区签名证明**的地址族可用。
+
+        用途：区分两种「代答族应答 + 无 RRSIG」：
+          * 还有真族可用（另一族判定为 genuine）→ 说明本可以拿到真数据，
+            签名区应答仍然无 RRSIG 只能是污染/剥离 → 必须丢弃（fail-closed）；
+          * 两族都不 genuine（真族不可达，链路本身不通）→ 这时丢弃等于
+            整机 SERVFAIL，按 require_rrsig 的可用性语义放行（未验证）。
+        """
+        try:
+            return any(
+                v == "genuine"
+                for v in (getattr(self, "_family_verdicts", None) or {}).values())
+        except Exception:
+            return False
+
     def _report_hijacked_path(self, qname: str, answer_ip: str):
         """该应答来自已被判定为「中间设备代答」的地址族 → 未验证放行
 
@@ -1536,9 +1579,10 @@ class IterativeResolver:
                                     rdclass: int) -> Optional[dns.message.Message]:
         """在与当前不同的**真族**上重解析同一问题（用于交叉印证镜像答案）
 
-        背景：境内 IPv4 根服务器 IP 由镜像应答、镜像不下发 DNSSEC；IPv6 方向
-        通常直达真实权威。`iterative.ipv4_verify=corroborate` 时，凡是走过
-        非真族（`_hijacked_path`）的应答，都要在这里用真族重解析一次：
+        背景：某些网络里 IPv4/53 被运营商镜像接管，镜像不下发 DNSSEC，而
+        IPv6 方向直达真实权威（是否如此由 `_probe_family_integrity` 实测判定，
+        不预设哪一族）。`iterative.ipv4_verify=corroborate` 时，凡是走过
+        被判定为非真族（`_hijacked_path`）的应答，都要在这里用真族重解析一次：
           * 真族答案随后走完整 DNSSEC 验签（这是"最大有效能"的验证强度）；
           * 两者内容不一致 → 说明镜像在说谎 → 调用方丢弃并告警；
           * 真族拿不到（该名字的权威只有 IPv4）→ 返回 None，由调用方按
@@ -1592,14 +1636,14 @@ class IterativeResolver:
     def _report_dnssec_mismatch(self, qname: str, answer_ip: str):
         """镜像族答案与真族答案不一致 → 疑似中间人（已改用真族答案）
 
-        这是 `iterative.ipv4_verify=corroborate` 的核心告警：境内 IPv4 镜像
-        即使伪造得很像真权威（AA/OPT/DO 齐全），只要它与 IPv6 真族的答案
-        不一致，就说明它在说谎。此时我们**不采信镜像**，直接把真族答案交给
-        后续 DNSSEC 验签，因此数据仍然是正确的——告警的意义是提示这条链路上
-        确实存在篡改行为，值得排查（路由/代理/运营商）。
+        这是 `iterative.ipv4_verify=corroborate` 的核心告警：被判定为镜像的
+        那一族即使伪造得很像真权威（AA/OPT/DO 齐全），只要它与另一族（真族）
+        的答案不一致，就说明它在说谎。此时我们**不采信镜像**，直接把真族答案
+        交给后续 DNSSEC 验签，因此数据仍然是正确的——告警的意义是提示这条
+        链路上确实存在篡改行为，值得排查（路由/代理/运营商）。
         """
         logger.warning(
-            "⚠️ 疑似中间人: %s 的 IPv4 镜像答案与 IPv6 真族不一致（来源 %s）"
+            "⚠️ 疑似中间人: %s 的镜像族答案与真族不一致（来源 %s）"
             " → 已丢弃镜像答案，改用真族答案（随后按 DNSSEC 验签）",
             _safe_qname(qname), answer_ip)
 
@@ -1652,8 +1696,10 @@ class IterativeResolver:
             q = dns.message.make_query(".", dns.rdatatype.DNSKEY,
                                        want_dnssec=True)
             q.flags &= ~dns.flags.RD
+            _rtt_t0 = time.perf_counter()
             r = await asyncio.wait_for(
                 dns.asyncquery.udp(q, ip, timeout=2.0), timeout=3.0)
+            _rtt = time.perf_counter() - _rtt_t0
             dk = next((rr for rr in r.answer
                        if rr.rdtype == dns.rdatatype.DNSKEY), None)
             sig = next((rr for rr in r.answer
@@ -1662,6 +1708,15 @@ class IterativeResolver:
             if dk is None or sig is None:
                 return False
             dns.dnssec.validate(dk, sig, {dns.name.root: anchor})
+            # 请求路径优化（2026-11-28）：把这次「真实往返」写入健康度表。
+            # 启动时 probe_root_authenticity 本来就对全部根发了 DNSKEY 查询，
+            # 顺手量到的 RTT 直接作为初值 → 第一个客户端查询的根跳就按实测
+            # 排序（本机实测 k/l 根 11-24ms，跨境根 200-290ms），不必再靠
+            # EWMA 从「中性 0.20s」慢慢学、更不会先踩到 200ms 的跨境根。
+            try:
+                self._server_health[str(ip)] = (float(_rtt), 0)
+            except Exception:
+                pass
             # 随机名查询可能被镜像“碰巧转发成功”，也可能瞬时抖动；
             # 连续两次都拿不到可验证的根 NSEC 才判镜像。
             return (await self._probe_root_nsec(ip, dk)
@@ -1670,7 +1725,22 @@ class IterativeResolver:
             return False
 
     async def _probe_root_nsec(self, ip: str, dk) -> bool:
-        """随机不存在 TLD：NXDOMAIN + 根签名 NSEC 且覆盖该名字"""
+        """随机不存在 TLD：NXDOMAIN + 根签名 NSEC 且覆盖该名字
+
+        2026-11-28 修复（严格鉴别真根/镜像根）：原实现只取 authority 里
+        **第一条** NSEC、再配第一条 RRSIG(NSEC) 做验签与覆盖判断。
+        但真实根对随机名字常同时返回两条 NSEC：
+          * 一条是区首记录（`.` → 第一个 TLD），
+          * 一条是**覆盖该随机名**的遮蔽记录。
+        第一条永远不覆盖随机名，于是 f 根（192.5.5.241 / 2001:500:2f::f）
+        被稳定误判为「镜像根」（实测连续 3 次 False，而它与 j/k 根返回
+        同样合法的 NXDOMAIN + NSEC + RRSIG）。
+
+        现在遍历全部 (NSEC, RRSIG(NSEC)) 组合：任意一条能被根 DNSKEY
+        验签通过、且区间覆盖该随机名，才认定该 IP 能提供根区签名的否定
+        证明。这只会把「真能提供证明的根」认回来，**不放宽**到「没有
+        证明也通过」——缓存型镜像仍然过不了这一关。
+        """
         import secrets
         try:
             label = "nx-" + secrets.token_hex(6) + "."
@@ -1682,35 +1752,47 @@ class IterativeResolver:
                 dns.asyncquery.udp(q, ip, timeout=2.0), timeout=3.0)
             if r.rcode() != dns.rcode.NXDOMAIN:
                 return False
-            nsec = next((rr for rr in r.authority
-                         if rr.rdtype == dns.rdatatype.NSEC), None)
-            nsig = next((rr for rr in r.authority
-                         if rr.rdtype == dns.rdatatype.RRSIG
-                         and rr.covers == dns.rdatatype.NSEC), None)
-            if nsec is None or nsig is None:
+            nsecs = [rr for rr in r.authority
+                     if rr.rdtype == dns.rdatatype.NSEC]
+            nsigs = [rr for rr in r.authority
+                     if rr.rdtype == dns.rdatatype.RRSIG
+                     and rr.covers == dns.rdatatype.NSEC]
+            if not nsecs or not nsigs:
                 return False
-            dns.dnssec.validate(nsec, nsig, {dns.name.root: dk})
-
-            def _covers(rd) -> bool:
-                try:
-                    owner = nsec.name
-                    nxt = rd.next
-                    if owner == qn or qn == nxt:
-                        return False
-                    if owner < nxt:
-                        return owner < qn < nxt
-                    if nxt < owner:
-                        return qn > owner or qn < nxt
-                    return False
-                except Exception:
-                    return False
-
-            return any(_covers(rd) for rd in nsec)
+            for nsec in nsecs:
+                for nsig in nsigs:
+                    try:
+                        dns.dnssec.validate(nsec, nsig, {dns.name.root: dk})
+                    except Exception:
+                        continue
+                    # RFC 4034 §4.1.1：owner < qname < next 即覆盖
+                    for rd in nsec:
+                        try:
+                            owner, nxt = nsec.name, rd.next
+                            if owner == qn or qn == nxt:
+                                continue
+                            if owner < nxt:
+                                if owner < qn < nxt:
+                                    return True
+                            elif qn > owner or qn < nxt:
+                                return True
+                        except Exception:
+                            continue
+            return False
         except Exception:
             return False
 
     async def probe_root_authenticity(self) -> set:
-        """探测全部根 IP，记录真正能提供根区证明的集合（缓存 600s）"""
+        """探测全部根 IP，记录真正能提供根区签名证明的集合（缓存 600s）
+
+        鉴别判据只有一条硬标准：**能不能对随机不存在 TLD 返回一条
+        根 DNSKEY 可验签、且区间覆盖该名字的 NSEC**。
+          * 真根 / 完整转发的根：可以（随机名由权威现场签署）；
+          * 只回缓存、无法生成现场否定证明的镜像根：不可以。
+        2026-11-28 修正：原实现只取第一条 NSEC，导致 f 根被稳定误判
+        （见 `_probe_root_nsec`）。修正后 IPv4/IPv6 的根按各自实测结果
+        独立判定，不再预设「IPv4 必为镜像」。
+        """
         now = time.time()
         if (getattr(self, "_genuine_roots", None) is not None
                 and now < getattr(self, "_root_probe_expire", 0.0)):
@@ -1720,17 +1802,36 @@ class IterativeResolver:
             *[self._probe_one_root(ip) for ip in roots],
             return_exceptions=True)
         genuine = {ip for ip, ok in zip(roots, results) if ok is True}
+        # 偶发丢包/超时会把真根误判成镜像（随机名 UDP 丢一次 + 两次尝试都超时
+        # 就会 False）。对首轮失败者再给一轮机会：只重试失败者，成功者不再发
+        # 查询，所以启动耗时只增加「失败那几台的一次探测」。
+        # 目的是让"IPv4/IPv6 各自有多少台能提供签名证明"这个判定稳定，
+        # 而不是每次启动在 3~6 台之间抖动。
+        _retry = [ip for ip, ok in zip(roots, results) if ok is not True]
+        if _retry:
+            _r2 = await asyncio.gather(
+                *[self._probe_one_root(ip) for ip in _retry],
+                return_exceptions=True)
+            genuine |= {ip for ip, ok in zip(_retry, _r2) if ok is True}
         self._genuine_roots = genuine
         self._mirror_roots = set(roots) - genuine
         self._root_probe_expire = now + (600.0 if genuine else 60.0)
         if genuine:
-            logger.info("根服务器鉴别: 真根 %d 台 %s；镜像 %d 台 %s",
-                        len(genuine), ", ".join(sorted(genuine)),
-                        len(self._mirror_roots),
-                        ", ".join(sorted(self._mirror_roots)))
+            # 按族分开记录，便于严格区分「IPv4 侧的根」与「IPv6 侧的根」：
+            # 两侧各自有多少台能提供根区签名否定证明、分别是哪几台。
+            _v4g = sorted(ip for ip in genuine if ":" not in ip)
+            _v6g = sorted(ip for ip in genuine if ":" in ip)
+            logger.info(
+                "根服务器鉴别: 能提供根区签名否定证明 %d 台"
+                "（IPv4 %d 台 %s；IPv6 %d 台 %s）；不提供证明 %d 台 %s",
+                len(genuine), len(_v4g), ", ".join(_v4g) or "-",
+                len(_v6g), ", ".join(_v6g) or "-",
+                len(self._mirror_roots),
+                ", ".join(sorted(self._mirror_roots)) or "-")
         else:
             logger.warning("根服务器鉴别: 没有可提供根区签名证明的根 "
-                           "（全部为镜像/被代答）→ DNSSEC 链不可用")
+                           "（IPv4/IPv6 两侧都被缓存型镜像/中间盒代答）"
+                           "→ DNSSEC 链不可用")
         return genuine
 
     # ---------- bootstrap 递归上游能力探测 ----------
@@ -1746,9 +1847,13 @@ class IterativeResolver:
             except Exception:
                 return None
 
+        # has_proof 用**未签名区**的 DS 查询（qq.com：.com 是 opt-out NSEC3，
+        # 无 DS → NODATA + NSEC3 + RRSIG）。用签名区的 DS（旧实现用
+        # deepseek.com）只能证明“能返回签名数据”，证明不了“能给出无 DS 的
+        # 否定证明”——后者才是链验证真正缺的那块材料。
         signed, proof = await asyncio.gather(
             _ask("www.cloudflare.com.", dns.rdatatype.A),
-            _ask("deepseek.com.", dns.rdatatype.DS),
+            _ask("qq.com.", dns.rdatatype.DS),
         )
         alive = signed is not None or proof is not None
         has_sig = (signed is not None
@@ -2560,6 +2665,8 @@ class IterativeResolver:
         _cached_start = self._closest_zone_servers(qname, qtype)
         if _cached_start is not None:
             servers, started_from_cache = _cached_start
+            # 缓存起跳：权威 IP 已知，立刻并行预取 qname 的 DS
+            self._prefetch_ds_now(qname)
         cname_targets: List[str] = []
         cname_chain: List[bytes] = []  # 中间跳 CNAME 响应 wire（供上层验签，防 target 篡改）
         # 本次迭代链里是否有**任何一跳**用了「已被判定为中间设备代答」的地址族。
@@ -2663,7 +2770,12 @@ class IterativeResolver:
                     return None
                 # 缓存里的权威已失效/换 IP：回退到根重新走完整链路，功能不降级
                 logger.debug("缓存区权威不可达，回退根服务器重试: %s", _safe_qname(qname))
-                self._zone_ns_cache.clear()
+                # 2026-11-28 修复：只作废**本次 qname 的后缀缓存**，不要
+                # `_zone_ns_cache.clear()` 全清——实测某个域名（wikipedia.org，
+                # 上游污染导致其 DS 查询反复失败）一次失败就把整个进程的
+                # 区域缓存清空，接下来所有域名都要从根重走，热路径从 60ms
+                # 退化到 300ms+。
+                self._invalidate_zone_cache(qname)
                 servers = list(self.root_servers)
                 started_from_cache = False
                 response = await self._query_servers(servers, qname, qtype, rdclass)
@@ -2816,10 +2928,22 @@ class IterativeResolver:
                 except Exception:
                     _minimize = False
             # 缓存「子区 → 权威 IP」：同 TLD 的后续查询 / DS 查询可少走 1-2 跳。
-            # 只缓存「从根起跳」链路上的 referral——缓存起跳之后的更深 referral
-            # 未经完整链路，可信度更低，不写缓存。
-            if not started_from_cache:
-                self._cache_zone_servers(response, next_servers, qname)
+            # 请求路径优化（2026-11-28）：**缓存起跳之后的深层 referral 也写入**。
+            # 原实现只在「从根起跳」时写缓存，于是 warmup/首次解析把 com. 写进
+            # 缓存后，同一域名的后续查询永远从 com. 起跳、再付一次 200ms+ 的 TLD
+            # 往返，而深层区（如 baidu.com.）永远进不了缓存 → 实测每个热查询都
+            # 白花一次 TLD RTT（320ms 里约 256ms 是这一跳）。
+            # 安全性不变：`_cache_zone_servers` 内部仍强制
+            #   ① referral 的 NS owner 必须是 qname 祖先区（bailiwick）、
+            #   ② 只收合法 IP、③ TTL 钳 60-600s。
+            # 而且写入的这组服务器**本来就已经被用来解析本次查询**——不写缓存
+            # 只是下次把同一批 IP 再问一遍，写缓存不会引入新的信任假设。
+            self._cache_zone_servers(response, next_servers, qname)
+            # DS 与 A/AAAA 并行（2026-11-28）：本跳 referral 若就是「最终
+            # 委托点」（zone == qname 的父区），立即后台预取该区的 DS。
+            # DS 由父区权威回答，与下一跳发往子区权威的 A/AAAA 互不依赖，
+            # 提前发起可省掉验证阶段一次 200–250ms 的串行父区往返。
+            self._maybe_prefetch_zone_ds(_zone, qname)
             servers = next_servers
             started_from_cache = False
         return None
@@ -2987,6 +3111,82 @@ class IterativeResolver:
         self._ds_inflight.pop(key, None)
         return resp
 
+    # ---------- DS 与 A/AAAA 并行预取 ----------
+
+    def _prefetch_ds_now(self, qname: str) -> None:
+        """缓存起跳时立即预取 qname 的 DS（与随后的 A/AAAA 完全并行）
+
+        为什么单独一个入口：从 `_zone_ns_cache` 起跳时，权威 IP 在**发查询
+        之前**就已经知道；此时把 DS 发出去，才能与 A/AAAA 真正同刻并行
+        （实测可把「com 权威往返 + DS 往返」两段串行压成一段）。
+        经 referral 才发现权威时（冷启动）走 `_maybe_prefetch_zone_ds`，
+        那条路径只能晚一个 RTT 发出，但仍有收益。
+        """
+        try:
+            if not getattr(self, "strict_dnssec", False):
+                return
+            if _DS_PREFETCH_CTX.get() or _CHAIN_ONLY_CTX.get():
+                # 链查询（DNSKEY/DS 本身）触发的 _iterate 不再预取，否则会
+                # 形成「链查询 → 预取 DS → 更深的链查询」的放大（实测包量翻倍）。
+                return
+            _qn = dns.name.from_text(str(qname).rstrip(".") + ".")
+            if _qn == dns.name.root:
+                return
+            asyncio.ensure_future(self._prefetch_zone_ds(_qn))
+        except Exception:
+            pass
+
+    def _maybe_prefetch_zone_ds(self, zone, qname: str) -> None:
+        """拿到「最终委托点」的 referral 时，后台预取该区的 DS（与 A/AAAA 并行）
+
+        为什么需要：DS 由**父区**权威回答，A/AAAA 由子区权威回答，两者
+        互不依赖。原实现是「先拿到 A/AAAA，等 DNSSEC 验证时再串行查 DS」，
+        实测每个域名多付一次 200–250ms 的父区往返（跨太平洋）。
+        这里在 referral 到达的瞬间就把 DS 查询发出去，验证开始时它已经在
+        路上（或已进 `_ds_cache`），主流程随后 await 的是同一个 future。
+
+        不改验证语义：DS 仍由 dnssec.py 用父区 DNSKEY 验签，失败仍判
+        bogus/indeterminate；预取只是**提前发起**，不跳过、不合并结论。
+        对 A 与 AAAA 一视同仁（DS 与 qtype 无关，v4/v6 优先策略也不影响）。
+
+        `_DS_PREFETCH_CTX` 防级联：预取任务自己走 `_iterate(zone, DS)`，
+        它再拿到 referral 时不会触发下一级预取。
+        """
+        try:
+            if not getattr(self, "strict_dnssec", False) or zone is None:
+                return
+            if _DS_PREFETCH_CTX.get() or _CHAIN_ONLY_CTX.get():
+                return
+            _qn = dns.name.from_text(str(qname).rstrip(".") + ".")
+            # 只对「qname 的祖先区 referral」预取，且预取目标是 **qname 自己的
+            # DS**（不是 zone 的 DS）：
+            #   * 查 baidu.com 时，根跳/缓存起跳给出的 referral zone=com.，
+            #     此刻就能把「baidu.com DS」发给 com. 权威——与主查询发往
+            #     com. 的「baidu.com A」并行，省掉验证阶段一次完整的父区往返；
+            #   * 中间跳若 zone 不是 qname 的祖先（不该发生），直接跳过。
+            try:
+                if not _qn.is_subdomain(zone):
+                    return
+            except Exception:
+                return
+            if _qn == dns.name.root:
+                return
+            asyncio.ensure_future(self._prefetch_zone_ds(_qn))
+        except Exception:
+            pass
+
+    async def _prefetch_zone_ds(self, zone) -> None:
+        """后台 DS 预取任务（异常全部吞掉，绝不影响主查询）"""
+        try:
+            _DS_PREFETCH_CTX.set(True)
+            await self._iterate_ds_cached(zone)
+            self._stats["ds_prefetched"] = (
+                self._stats.get("ds_prefetched", 0) + 1)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
     def _invalidate_zone_cache(self, qname: str):
         """丢弃 qname 各级后缀的区域权威/DS/已验证 DNSKEY 缓存
 
@@ -3079,24 +3279,28 @@ class IterativeResolver:
     def _looks_fake(resp) -> bool:
         """应答形态是否**明显不是**真权威发出来的（用于标记"该跳不可信"）
 
-        判据（都是真权威必须满足的硬性形态，RFC 1035 / 6891 / 4035）：
-          * 我们查询带了 EDNS+DO，真权威应答必然带 OPT 并回声 DO；
-            没有 OPT、或 OPT 里 DO=0 → 不是真权威（或它根本不懂 DNSSEC）；
+        判据（只认「真权威必然满足」的硬形态，RFC 1035 / 6891）：
           * 有 answer 或 SOA（=权威应答）却没有 AA 位 → 不是权威应答
-            （referral 本来就没有 AA，不算）。
-        只用于**降低误判**：调用方要求「该族已被判定为代答」且本函数为真，
-        才会把应答标成走了代答族。宁可漏标（走正常验证），不可错标。
+            （referral 本来就没有 AA，不算）；
+          * 完全没有 OPT（我们的查询带了 EDNS）→ 应答设备不支持 EDNS。
+
+        ★ 2026-11-28 修复（污染判定误伤）：**不再用「DO 回声」判假**。
+          实测大量合法权威（qq.com 的 ns1/ns3/ns4、Azure 的 ns*-39.azure-dns.*）
+          在响应 OPT 里把 DO 置 0——DO 回声并非所有权威都实现，拿它判假会把
+          真实权威全部标成"代答族"，反而让污染答案借 `hijacked_path` 被
+          按可用性放行（wikipedia.org 的假 A 记录就是这样漏过去的）。
+          对签名区，可靠判据是 DNSSEC 验证（缺 RRSIG 即 bogus）；本函数
+          只做「形态上明显不对」的初筛。
         """
         try:
-            if resp.opt is None:
-                return True
-            if not (resp.ednsflags & dns.flags.DO):
-                return True
+            has_opt = resp.opt is not None
             has_data = bool(resp.answer) or any(
                 x.rdtype == dns.rdatatype.SOA for x in resp.authority)
             is_referral = (not resp.answer) and any(
                 x.rdtype == dns.rdatatype.NS for x in resp.authority)
             if has_data and not is_referral and not (resp.flags & dns.flags.AA):
+                return True
+            if not has_opt:
                 return True
             return False
         except Exception:
@@ -3369,10 +3573,11 @@ class IterativeResolver:
             self, qname: str, qtype: int) -> Optional[dns.message.Message]:
         """从递归 bootstrap 上游取**带 DNSSEC 材料**的应答
 
-        中国网络里 IPv4 迭代链常被镜像代答，拿不到父区 NSEC/NSEC3 否定证明
+        某些网络里迭代链会被镜像代答，拿不到父区 NSEC/NSEC3 否定证明
         或 DNSKEY/RRSIG；但配置里的递归上游（如 52.80.66.66）可能返回完整的
         NSEC3+RRSIG。这里只负责取回原始报文，是否可信仍由 dnssec.py 用
         DNSKEY 逐级验签决定；没有签名材料的应答不会作为链证据。
+        （本机 2026-11-28 实测 IPv4/IPv6 两族都能提供签名证明，此兜底不常触发。）
         """
         _probed = getattr(self, "_bootstrap_dnssec_resolvers", None)
         if _probed is not None:
@@ -3641,8 +3846,18 @@ class IterativeResolver:
         风暴时把 bootstrap DNS 打爆。
         """
         servers = [str(s) for s in (self.config.bootstrap_resolvers or [])]
-        # 启动探测到的可达集合优先；空/未探测才回退配置全量
+        # 2026-11-28 修复：优先用**启动时已探测出「能提供 DNSSEC 证明」**的那几台。
+        # 原实现按 `_bootstrap_alive`（只要可达）取前 3 台，配置顺序里若前几台
+        # 恰好是不回签名/回 SERVFAIL 的，兜底拿回来的明文数据既验不了链、
+        # 又占用了兜底预算。现在顺序是：
+        #   ① _bootstrap_dnssec_resolvers（能给出 NSEC3/RRSIG/DS 证明）
+        #   ② _bootstrap_alive（可达但未证明）
+        #   ③ 配置全量（尚未探测时）
+        _dnssec_res = getattr(self, "_bootstrap_dnssec_resolvers", None)
         _alive = getattr(self, "_bootstrap_alive", None)
+        if _dnssec_res:
+            servers = list(_dnssec_res) + [s for s in servers
+                                           if s not in _dnssec_res]
         if _alive:
             servers = [s for s in servers if s in _alive] or list(_alive)
         if not servers:
@@ -3688,13 +3903,18 @@ class IterativeResolver:
                             r = t.result()
                         except Exception:
                             continue
-                        if r is not None and r.answer:
+                        if (r is not None and r.answer
+                                and r.rcode() == dns.rcode.NOERROR):
+                            # 只接受 NOERROR 且有答案的应答：SERVFAIL/REFUSED
+                            # 即使带解析器附加数据也不能当兜底结果。
                             logger.debug(
                                 "迭代兜底：%s %s 经 bootstrap %s 递归取到 %d 条答案",
                                 _safe_qname(qname),
                                 dns.rdatatype.to_text(qtype),
                                 tasks.get(t, "?"), len(r.answer),
                             )
+                            self._stats["bootstrap_fallback"] = (
+                                self._stats.get("bootstrap_fallback", 0) + 1)
                             return r
                 return None
             finally:
@@ -3766,7 +3986,12 @@ class IterativeResolver:
                         _cached_name(qname))
                 except Exception:
                     _has_ds = None
-                if _has_ds is not True:
+                if _has_ds is False:
+                    # 只有「父区已用签名否定证明确认无 DS」才允许用明文兜底。
+                    # ★ 2026-11-28 收紧：原来写的是 `is not True`，于是
+                    #   「无法判定（None）」也放行——攻击者只要把 DS 查询弄失败，
+                    #   就能拿明文兜底数据绕过签名区验证。现在 True/None 都
+                    #   继续走验签（签名区会 bogus 丢弃）。
                     self._stats["insecure"] += 1
                     self._stats["success"] += 1
                     self._last_release = "bootstrap"
@@ -3853,19 +4078,45 @@ class IterativeResolver:
             self._last_release = "dnssec_absent"
             return resp
         # 3) 代答族降级（require_rrsig=false）：按配置未验证放行
+        #
+        # ★ 2026-11-28 修复（真实污染漏放）：**签名区绝不因"代答族"标记放行**。
+        #   实测 wikipedia.org 被链路污染：伪造应答 AA=1/OPT=1 但没有 RRSIG，
+        #   旧逻辑按 hijacked_path 直接放行 → 客户端拿到 31.13.x（Facebook）
+        #   的假 A 记录。签名区（父区有 DS）不可能合法返回「无 RRSIG 的 A 应答」，
+        #   所以这类应答必须继续走 DNSSEC 验证（会判 bogus 丢弃），
+        #   只有「该名字所在区确实未签名」时才按未验证放行。
         if (not getattr(self, "_require_rrsig", False)
                 and getattr(resp, "_hijacked_path", False)):
-            self._stats["hijacked_path"] = (
-                self._stats.get("hijacked_path", 0) + 1)
-            self._stats["insecure"] += 1
-            self._stats["success"] += 1
-            self._last_release = "hijacked_path"
+            _signed_zone = None
             try:
-                self._report_hijacked_path(
-                    qname, getattr(resp, "_answer_ip", "?"))
+                _signed_zone = await self._dnssec._zone_has_ds(
+                    dns.name.from_text(qname))
             except Exception:
-                pass
-            return resp
+                _signed_zone = None
+            if (_signed_zone is True and self._has_genuine_family()
+                    and bool(getattr(resp, "answer", None))):
+                # 2026-11-28：**不再给 family=ipv4 开例外**。旧实现允许
+                # 「强制 ipv4 + 签名区伪造成立 + 有 answer」降级放行，
+                # 等于用户选了 ipv4 就等于接受任意伪造 A 记录；现在一律
+                # 丢弃（要可用性请配 ipv4_verify=corroborate，由真族印证）。
+                logger.debug(
+                    "DNSSEC: %s 的应答来自代答路径，但该名字所在区已签名"
+                    "（父区有 DS）且仍有真族可用 → 继续验签，不按可用性放行",
+                    _safe_qname(qname))
+                self._stats["hijacked_signed_drop"] = (
+                    self._stats.get("hijacked_signed_drop", 0) + 1)
+            else:
+                self._stats["hijacked_path"] = (
+                    self._stats.get("hijacked_path", 0) + 1)
+                self._stats["insecure"] += 1
+                self._stats["success"] += 1
+                self._last_release = "hijacked_path"
+                try:
+                    self._report_hijacked_path(
+                        qname, getattr(resp, "_answer_ip", "?"))
+                except Exception:
+                    pass
+                return resp
         try:
             q = dns.message.make_query(qname, qtype, want_dnssec=True)
             ok, status, info = await self._dnssec.validate_response(
@@ -3889,12 +4140,33 @@ class IterativeResolver:
                 _no_sig = False
             if (not getattr(self, "_require_rrsig", False)
                     and _was_hijacked and _no_sig):
-                self._stats["hijacked_path"] = (
-                    self._stats.get("hijacked_path", 0) + 1)
-                self._stats["insecure"] += 1
-                self._stats["success"] += 1
-                self._last_release = "hijacked_path"
-                return resp
+                # ★ 2026-11-28 修复（第二处漏放）：同 3) 分支——**签名区绝不
+                #   因"代答族 + 无 RRSIG"而放行**。这里正是 wikipedia.org
+                #   假 A 记录真正被放行的地方：validate_response 已判 bogus，
+                #   却被本分支按可用性降级放行。
+                #   只有「该名字所在区已被证明未签名」才降级；签名区丢弃。
+                _signed_zone2 = None
+                try:
+                    _signed_zone2 = await self._dnssec._zone_has_ds(
+                        dns.name.from_text(qname))
+                except Exception:
+                    _signed_zone2 = None
+                if (_signed_zone2 is True and self._has_genuine_family()
+                        and bool(getattr(resp, "answer", None))):
+                    # 2026-11-28：与 3) 分支一致，family=ipv4 也**不再例外**。
+                    logger.debug(
+                        "DNSSEC: %s 的应答来自代答路径且无 RRSIG，但该名字"
+                        "所在区已签名（父区有 DS）→ 丢弃，不降级放行",
+                        _safe_qname(qname))
+                    self._stats["hijacked_signed_drop"] = (
+                        self._stats.get("hijacked_signed_drop", 0) + 1)
+                else:
+                    self._stats["hijacked_path"] = (
+                        self._stats.get("hijacked_path", 0) + 1)
+                    self._stats["insecure"] += 1
+                    self._stats["success"] += 1
+                    self._last_release = "hijacked_path"
+                    return resp
             self._stats["bogus"] += 1
             self._last_release = status
             self._warn_dnssec_drop(qname, status, info.get("detail", ""))

@@ -144,6 +144,16 @@ class DNSSECValidator:
         # 链路级信任源可用性（根锚 → 根 DNSKEY 验证）：缓存 30 分钟 / 60 秒
         self._root_avail = False
         self._root_avail_expire = 0.0
+        # 根区 DNSKEY RRset 缓存：(已用内置根锚验签通过的 rrset, 失效时间戳)。
+        # 2026-11-28（请求路径优化）：原实现对**根区没有任何缓存**——
+        # `_get_verified_zone_keys(root)` 每次调用都会重新发一次 `. DNSKEY`
+        # 查询（实测每次解析至少 1 次、冷启动链验证里 2-5 次，每次 12-50ms
+        # 且是 2 台根并行发出的 2 个包）。根 DNSKEY 是整条信任链的公共祖先，
+        # 每次验证都重查纯属重复劳动。
+        # 安全性：这里缓存的只是**已经被内置信任锚验签通过**的 DNSKEY RRset，
+        # 缓存时长取 RRset 自身 TTL（钳 60-3600s）；TTL 到期后重新查询+验签，
+        # 因此 KSK/ZSK 轮换在该窗口内仍能被感知，验证强度不变。
+        self._root_dnskey_cache: Optional[Tuple[Any, float]] = None
         # 「name 是否为父区委托点」缓存：name → (bool, expire_at)。
         # 用于 DS NODATA 无否定证明时区分「委托点 apex」与「区内普通名」，
         # 防止把父区自己的 DS 误当成子区已签名（详见 _zone_has_ds_uncached）。
@@ -185,6 +195,7 @@ class DNSSECValidator:
     def clear_zone_cache(self):
         """清除已缓存的已验证区 DNSKEY（网络变化时调用）"""
         self._verified_zone_cache.clear()
+        self._root_dnskey_cache = None
 
     def _parse_root_anchor(self) -> Dict:
         """
@@ -322,13 +333,31 @@ class DNSSECValidator:
                             **result_info,
                             "detail": "验签后端缺失且 require_rrsig=true（fail-closed）",
                         }
-                    # 有 RRSIG 但链上暂时取不到 key（indeterminate）：
-                    # 不是伪造，按可用性放行；绝不能落到下面“无 RRSIG”的
-                    # 严格分支（那会把冷启动链超时判成签名被剥离）。
+                    # 有 RRSIG 但链上取不到 key（indeterminate）。
+                    # ★ 2026-11-28 收紧：必须区分「链路根本不提供 DNSSEC」
+                    #   与「链路能验签、但该名字的链证据被抹掉」：
+                    #   * 根链不可用（根 DNSKEY 都验不了）→ 按 absent 放行；
+                    #   * 根链可用、只是该 signer 的 DS/DNSKEY 取不到 →
+                    #     这正是「剥离型」降级的形态：先让 DNSKEY/DS 查询失败，
+                    #     再让未验证数据以 indeterminate 放行。fail-closed。
+                    #   判定必须要求「有签名」（has_rrsig 分支才走到这里），
+                    #   因此不会影响未签名域名的正常放行。
+                    _root_ok = False
+                    try:
+                        _root_ok = await self._root_chain_available()
+                    except Exception:
+                        _root_ok = False
+                    if _root_ok:
+                        self._stats["bogus"] += 1
+                        return False, "bogus", {
+                            **result_info,
+                            "detail": ("有 RRSIG 但链证据取不到，且根链可验签"
+                                       "（疑似剥离攻击，fail-closed）"),
+                        }
                     self._stats["indeterminate"] += 1
                     return True, "indeterminate", {
                         **result_info,
-                        "detail": "链暂时不可用（indeterminate，不判 bogus）",
+                        "detail": "链路不提供 DNSSEC 材料（indeterminate，放行）",
                     }
             except dns.dnssec.ValidationFailure as e:
                 self._stats["bogus"] += 1
@@ -677,6 +706,8 @@ class DNSSECValidator:
         is_nxdomain = (response.rcode() == dns.rcode.NXDOMAIN)
         has_nsec = False
         semantic_ok = False
+        _nsec_rrsets = []
+        _nsec3_rrsets = []
         for rrset in response.authority:
             if rrset.rdtype not in (dns.rdatatype.NSEC, dns.rdatatype.NSEC3):
                 continue
@@ -688,36 +719,303 @@ class DNSSECValidator:
                     continue
             except Exception:
                 continue
+            if rrset.rdtype == dns.rdatatype.NSEC:
+                _nsec_rrsets.append(rrset)
+            else:
+                _nsec3_rrsets.append(rrset)
             for rd in rrset:
                 if rrset.rdtype == dns.rdatatype.NSEC:
                     if is_nxdomain:
-                        if self._nsec_covers(rd, rrset.name, qn_final):
-                            semantic_ok = True
-                    else:
-                        # NODATA：owner 必须等于被查名且位图不含 qtype
-                        if rrset.name == qn_final and not self._nsec_has_type(rd, qtype):
-                            semantic_ok = True
+                        # NXDOMAIN 的完整证明在循环后统一判定（需要跨多条
+                        # NSEC：覆盖 qname + 覆盖 *.ce），这里只收集 rrset。
+                        continue
+                    # NODATA：owner 必须等于被查名，且位图既不含 qtype
+                    # 也不含 CNAME。
+                    # ★ 2026-11-28 补强（RFC 4035 §5.4）：若该 owner 是
+                    #   CNAME，正确应答应当是 CNAME 而不是 NODATA；
+                    #   缺这条检查时，攻击者可用「位图含 CNAME、不含 qtype」
+                    #   的 NSEC 把 CNAME 应答伪装成 NODATA 否定证明。
+                    if (rrset.name == qn_final
+                            and not self._nsec_has_type(rd, qtype)
+                            and not self._nsec_has_type(
+                                rd, dns.rdatatype.CNAME)):
+                        semantic_ok = True
                 else:
+                    if is_nxdomain:
+                        continue
                     th = self._nsec3_hash(
                         qn_final, rd.salt, rd.iterations, rd.algorithm)
                     oh = self._nsec3_owner_hash(rrset.name)
                     if not th or not oh:
                         continue
-                    if is_nxdomain:
-                        if self._hash_in_interval(th, oh, rd.next):
-                            semantic_ok = True
-                    else:
-                        if oh == th and not self._nsec_has_type(rd, qtype):
-                            semantic_ok = True
-                        elif (qtype == dns.rdatatype.DS
-                              and self._nsec3_optout(rd)
-                              and self._hash_in_interval(th, oh, rd.next)):
-                            # RFC 5155 §8.6：opt-out 区间覆盖 + DS 查询
-                            # = 该委托没有 DS 的合法 NODATA 证明。
-                            semantic_ok = True
+                    # NODATA：要求位图不含 qtype 且不含 CNAME
+                    if (oh == th
+                            and not self._nsec_has_type(rd, qtype)
+                            and not self._nsec_has_type(
+                                rd, dns.rdatatype.CNAME)):
+                        semantic_ok = True
+                    elif (qtype == dns.rdatatype.DS
+                          and self._nsec3_optout(rd)
+                          and self._hash_in_interval(th, oh, rd.next)):
+                        # RFC 5155 §8.6：opt-out 区间覆盖 + DS 查询
+                        # = 该委托没有 DS 的合法 NODATA 证明。
+                        semantic_ok = True
         if not has_nsec:
             return None
-        return semantic_ok
+        if is_nxdomain:
+            # RFC 4035 §5.4 / RFC 5155 §7.2.1：NXDOMAIN 必须同时证明
+            #   ① qname 不存在（NSEC 覆盖 qname / NSEC3 覆盖 hash(next closer)）；
+            #   ② 该名字的**通配符也不存在**（NSEC/NSEC3 覆盖 `*.ce`）。
+            # 只证明 ① 时，攻击者可用一条真实覆盖 qname 的 NSEC 重放成
+            # NXDOMAIN，把本该由 `*.ce` 回答的名字变成"不存在"（隐藏记录 +
+            # 拒绝服务），而 DNSSEC 验签仍然通过。
+            try:
+                if self._nxdomain_proof_nsec(_nsec_rrsets, qn_final, soa_zone):
+                    return True
+                if self._nxdomain_proof_nsec3(_nsec3_rrsets, qn_final, soa_zone):
+                    return True
+            except Exception:
+                pass
+            return False
+        if semantic_ok:
+            return True
+        # 通配符 NODATA（2026-11-28 新增）：qname 不存在、但 `*.ce` 存在且
+        # 没有该类型时，权威返回的是 NODATA。上面的精确匹配分支处理不了
+        # 这种形态（NSEC owner 是 `*.ce` 而不是 qname），此前会被判
+        # “无否定证明” → 合法响应被当 bogus 丢弃。
+        if not is_nxdomain:
+            try:
+                if self._wildcard_nodata_nsec(_nsec_rrsets, qn_final, qtype,
+                                              soa_zone):
+                    return True
+                if self._wildcard_nodata_nsec3(_nsec3_rrsets, qn_final, qtype,
+                                               soa_zone):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _nsec3_match_name(self, nsec3s, name) -> bool:
+        """nsec3s 中是否存在 owner-hash == hash(name) 的记录（证明 name 存在）"""
+        try:
+            for rrset in nsec3s:
+                oh = self._nsec3_owner_hash(rrset.name)
+                if not oh:
+                    continue
+                for rd in rrset:
+                    th = self._nsec3_hash(
+                        name, rd.salt, rd.iterations, rd.algorithm)
+                    if th and oh == th:
+                        return True
+        except Exception:
+            return False
+        return False
+
+    def _nsec3_cover_name(self, nsec3s, name) -> bool:
+        """nsec3s 中是否存在覆盖 hash(name) 的区间（证明 name 不存在）"""
+        try:
+            for rrset in nsec3s:
+                oh = self._nsec3_owner_hash(rrset.name)
+                if not oh:
+                    continue
+                for rd in rrset:
+                    th = self._nsec3_hash(
+                        name, rd.salt, rd.iterations, rd.algorithm)
+                    if th and self._hash_in_interval(th, oh, rd.next):
+                        return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _is_wild_name(name) -> bool:
+        try:
+            return bool(name.is_wild())
+        except Exception:
+            return str(name).startswith("*.")
+
+    def _nxdomain_proof_nsec(self, nsecs, qname, zone) -> bool:
+        """NXDOMAIN 的 NSEC 完整证明（两段，RFC 4035 §5.4）
+
+        ① 存在 NSEC 覆盖 qname（qname 不存在）；
+        ② 对某个 ce（qname 的祖先），存在 NSEC 覆盖 `*.ce`
+           （通配符也不存在）。
+
+        只做 ① 时，攻击者重放一条真实覆盖 qname 的 NSEC 就能把
+        「本该由 `*.ce` 回答」的名字伪装成 NXDOMAIN（隐藏记录 + DoS），
+        而验签完全通过。
+        """
+        if not nsecs:
+            return False
+        q_covered = False
+        for rrset in nsecs:
+            if self._is_wild_name(rrset.name):
+                continue
+            for rd in rrset:
+                if self._nsec_covers(rd, rrset.name, qname):
+                    q_covered = True
+                    break
+            if q_covered:
+                break
+        if not q_covered:
+            return False
+        for _nc, ce in self._ancestor_pairs(qname, zone):
+            try:
+                wc = dns.name.from_text("*." + ce.to_text())
+            except Exception:
+                continue
+            for rrset in nsecs:
+                for rd in rrset:
+                    if self._nsec_covers(rd, rrset.name, wc):
+                        return True
+        return False
+
+    def _nxdomain_proof_nsec3(self, nsec3s, qname, zone) -> bool:
+        """NXDOMAIN 的 NSEC3 完整证明（三段，RFC 5155 §7.2.1）
+
+        ① NSEC3 匹配 hash(ce)   —— closest encloser 存在；
+        ② NSEC3 覆盖 hash(next closer) —— qname 与 ce 之间那一级不存在；
+        ③ NSEC3 覆盖 hash(`*.ce`) —— 通配符不存在。
+        """
+        if not nsec3s:
+            return False
+        for nc, ce in self._ancestor_pairs(qname, zone):
+            if not self._nsec3_match_name(nsec3s, ce):
+                continue
+            if not self._nsec3_cover_name(nsec3s, nc):
+                continue
+            try:
+                wc = dns.name.from_text("*." + ce.to_text())
+            except Exception:
+                continue
+            if self._nsec3_cover_name(nsec3s, wc):
+                return True
+        return False
+
+    @staticmethod
+    def _ancestor_pairs(qname: dns.name.Name, zone: dns.name.Name):
+        """返回 [(next_closer, closest_encloser)]，从最具体到 zone
+
+        例：qname=a.b.example.com，zone=example.com →
+            [(a.b.example.com, b.example.com), (b.example.com, example.com)]
+        """
+        out = []
+        try:
+            cur = qname
+            while (cur != zone and cur != dns.name.root
+                   and len(cur.labels) > len(zone.labels)):
+                out.append((cur, cur.parent()))
+                cur = cur.parent()
+        except Exception:
+            return []
+        return out
+
+    def _wildcard_nodata_nsec(self, nsecs, qname, qtype, zone) -> bool:
+        """RFC 4035 §5.4：通配符 NODATA 的 NSEC 证明
+
+        需要同时满足：
+          1) 存在 owner 为 `*.ce` 的 NSEC，位图不含 qtype、也不含 CNAME
+             （通配符存在，但没有该类型）；
+          2) 存在 NSEC 覆盖 qname（证明 qname 本身不存在，走的是通配符展开）。
+        """
+        if not nsecs:
+            return False
+        for _nc, ce in self._ancestor_pairs(qname, zone):
+            try:
+                wc = dns.name.from_text("*." + ce.to_text())
+            except Exception:
+                continue
+            wildcard_ok = False
+            for rrset in nsecs:
+                if rrset.name != wc:
+                    continue
+                for rd in rrset:
+                    if (not self._nsec_has_type(rd, qtype)
+                            and not self._nsec_has_type(
+                                rd, dns.rdatatype.CNAME)):
+                        wildcard_ok = True
+                        break
+                if wildcard_ok:
+                    break
+            if not wildcard_ok:
+                continue
+            for rrset in nsecs:
+                try:
+                    _is_wild = rrset.name.is_wild()
+                except Exception:
+                    _is_wild = str(rrset.name).startswith("*.")
+                if _is_wild:
+                    # 覆盖检查只针对普通名字的 NSEC
+                    continue
+                for rd in rrset:
+                    if self._nsec_covers(rd, rrset.name, qname):
+                        return True
+        return False
+
+    def _wildcard_nodata_nsec3(self, nsec3s, qname, qtype, zone) -> bool:
+        """RFC 5155 §7.2.5：通配符 NODATA 的 NSEC3 证明
+
+        需要三段（缺一不可）：
+          1) 匹配 closest encloser：存在 NSEC3 其 owner hash == hash(ce)
+             （证明 ce 存在）；
+          2) 覆盖 next closer：存在 NSEC3 覆盖 hash(nc)（证明 qname 与 ce
+             之间那一级不存在）；
+          3) 匹配通配符：存在 NSEC3 其 owner hash == hash(*.ce)，且位图
+             不含 qtype 与 CNAME。
+        """
+        if not nsec3s:
+            return False
+        for nc, ce in self._ancestor_pairs(qname, zone):
+            # 1) ce 存在
+            ce_ok = False
+            for rrset in nsec3s:
+                oh = self._nsec3_owner_hash(rrset.name)
+                if not oh:
+                    continue
+                for rd in rrset:
+                    th = self._nsec3_hash(
+                        ce, rd.salt, rd.iterations, rd.algorithm)
+                    if th and oh == th:
+                        ce_ok = True
+                        break
+                if ce_ok:
+                    break
+            if not ce_ok:
+                continue
+            # 2) next closer 被覆盖
+            nc_ok = False
+            for rrset in nsec3s:
+                oh = self._nsec3_owner_hash(rrset.name)
+                if not oh:
+                    continue
+                for rd in rrset:
+                    th = self._nsec3_hash(
+                        nc, rd.salt, rd.iterations, rd.algorithm)
+                    if th and self._hash_in_interval(th, oh, rd.next):
+                        nc_ok = True
+                        break
+                if nc_ok:
+                    break
+            if not nc_ok:
+                continue
+            # 3) *.ce 存在且位图不含 qtype / CNAME
+            try:
+                wc = dns.name.from_text("*." + ce.to_text())
+            except Exception:
+                continue
+            for rrset in nsec3s:
+                oh = self._nsec3_owner_hash(rrset.name)
+                if not oh:
+                    continue
+                for rd in rrset:
+                    th = self._nsec3_hash(
+                        wc, rd.salt, rd.iterations, rd.algorithm)
+                    if (th and oh == th
+                            and not self._nsec_has_type(rd, qtype)
+                            and not self._nsec_has_type(
+                                rd, dns.rdatatype.CNAME)):
+                        return True
+        return False
 
 
     def _ds_nodata_proves_insecure(self, resp, name: dns.name.Name,
@@ -969,6 +1267,17 @@ class DNSSECValidator:
 
         比 `_query_rrset` 多返回完整报文：判定「DS NODATA 是否成立」必须看
         否定证明（NSEC/NSEC3），只有 rrset 是不够的。
+
+        ★ 2026-11-28 补强：**校验应答的 AA 位**。
+          DS / DNSKEY 只能由区的权威服务器回答（RFC 4035 §2.2/§3.1.4.1），
+          非权威应答（AA=0）意味着它来自递归镜像/中间盒：
+            - 伪造的数据会在后面的 dnssec.validate 验签失败（bogus）；
+            - 但「剥离型」降级不靠伪造：它把回答改成 NODATA/空，让
+              链验证误以为“该区未签名”。所以这里对 AA=0 的应答**不再
+              当作链证据**（返回 (None, None, resp)，调用方按
+              indeterminate 处理并置 _LINK_UNTRUSTED），把“剥离”挡在
+              判定之前，而不是事后靠否定证明兜底。
+          转发型镜像会保留原应答的 AA=1，因此不会误伤。
         """
         if self._dns_query_callback is None:
             return None, None, None
@@ -985,6 +1294,18 @@ class DNSSECValidator:
         except Exception as e:
             logger.debug("查询 %s %s 失败: %s", zone, dns.rdatatype.to_text(rdtype), e)
             return None, None, None
+
+        # 非权威应答不能作为链证据（见 docstring）
+        try:
+            if not (resp.flags & dns.flags.AA):
+                _LINK_UNTRUSTED.set(True)
+                logger.debug(
+                    "DNSSEC 链查询: %s %s 的应答没有 AA（非权威，来自镜像/"
+                    "中间盒）→ 不作为链证据", zone,
+                    dns.rdatatype.to_text(rdtype))
+                return None, None, resp
+        except Exception:
+            pass
 
         target = None
         for rrset in resp.answer:
@@ -1038,6 +1359,14 @@ class DNSSECValidator:
 
         if zone == root_name:
             # 根区：用内置根锚验证根 DNSKEY，得到含 ZSK 的完整根密钥集
+            # 请求路径优化：已用信任锚验签通过的根 DNSKEY 在 TTL 内直接复用，
+            # 不再为每次链验证重发 `. DNSKEY`（原先每查询 1-5 次、每次 12-50ms）。
+            _rc = getattr(self, "_root_dnskey_cache", None)
+            if _rc is not None:
+                _cached_rrset, _expire = _rc
+                if time.time() < _expire:
+                    return "secure", {root_name: _cached_rrset}
+                self._root_dnskey_cache = None
             dnskey_rrset, sigs = await self._query_rrset(zone, dns.rdatatype.DNSKEY)
             if dnskey_rrset is None or sigs is None:
                 return "indeterminate", {root_name: root_anchor}
@@ -1047,6 +1376,12 @@ class DNSSECValidator:
                 return "bogus", {}
             except Exception:
                 return "indeterminate", {root_name: root_anchor}
+            try:
+                _ttl = float(getattr(dnskey_rrset, "ttl", 600) or 600)
+            except Exception:
+                _ttl = 600.0
+            self._root_dnskey_cache = (
+                dnskey_rrset, time.time() + max(60.0, min(_ttl, 3600.0)))
             return "secure", {root_name: dnskey_rrset}
 
         cached = self._verified_zone_cache.get(zone)

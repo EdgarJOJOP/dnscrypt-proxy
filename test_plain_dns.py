@@ -2992,13 +2992,15 @@ async def run_part_i() -> bool:
           r is not None and v4 == 0 and eng._preferred_family == "6",
           "v4查询=%d stats=%s" % (v4, dict(eng.stats)))
 
-    # I6 真族拿不到该名字（跳内无 v6 地址）→ 印证不可用 → 按未验证放行
+    # I6（2026-11-28 收紧）：强制 family=ipv4 + 真族不可达 + 签名区伪造 A
+    #   → **不再按可用性放行**。旧行为允许「用户选了 ipv4 就等于接受任意
+    #   伪造 A 记录」，这是真实污染（wikipedia 类）能漏过去的口子。
+    #   仍保留的可用性出口：未签名区、或应答不含伪造数据（NXDOMAIN/NODATA）。
     w = MirrorWorld(v6_glue=False)
     eng, hits = _mirror_engine(w, "ipv4", "corroborate")
     r = await eng.resolve("www.secure.test.", dns.rdatatype.A)
-    check("I6 真族不可达时印证自动放弃 → 未验证放行（不 SERVFAIL）",
-          r is not None
-          and eng._last_release in ("hijacked_path", "dnssec_absent", ""),
+    check("I6 强制 ipv4 + 签名区伪造 A → 丢弃（不再按可用性放行）",
+          r is None,
           "release=%r stats=%s" % (eng._last_release, dict(eng.stats)))
 
     # I7 配置解析：合法值生效、非法值安全回退
@@ -3054,11 +3056,13 @@ async def run_part_i() -> bool:
     warned = {}
     try:
         for policy in ("strict", "corroborate", "none"):
-            # v6 不可达 → 应答只能来自镜像族，必然走 hijacked_path 分支
+            # v6 不可达 → 应答只能来自镜像族，必然走 hijacked_path 分支。
+            # 用**未签名区** www.insecure.test.：签名区现在一律丢弃（见 I8b），
+            # 只有未签名区才按 require_rrsig 的可用性语义放行并告警。
             eng, _h = _split_engine(SplitWorld(v6_glue=False))
             eng._ipv4_verify = policy
             cap.msgs.clear()
-            await eng.resolve("www.secure.test.", dns.rdatatype.A)
+            await eng.resolve("www.insecure.test.", dns.rdatatype.A)
             # 只统计**逐域名降级**那条；「地址族完整性 … 判定被中间设备代答」
             # 是首次判定时的一条结论日志，与本次要求无关，不能算进来
             warned[policy] = sum(
@@ -3067,14 +3071,51 @@ async def run_part_i() -> bool:
     finally:
         lg.removeHandler(cap)
         lg.setLevel(_old_level)
-    check("I8 代答族降级告警只在 ipv4_verify=strict 时打印"
-          "（corroborate/none 静默）",
+    check("I8 未签名区 + 代答族：strict 告警放行，corroborate/none 静默",
           warned.get("strict", 0) >= 1
           and warned.get("corroborate", 1) == 0
           and warned.get("none", 1) == 0,
           "strict=%d corroborate=%d none=%d"
           % (warned.get("strict", 0), warned.get("corroborate", 0),
              warned.get("none", 0)))
+
+    # I8b（2026-11-28 修复真实污染漏放）：**签名区 + 代答族应答一律丢弃**。
+    # 实测 wikipedia.org 被链路污染（伪造 AA=1/OPT=1 但无 RRSIG），旧逻辑
+    # 按 hijacked_path 降级放行，客户端拿到 31.13.x（Facebook）的假 A 记录。
+    # 签名区不可能合法返回「无 RRSIG 的 A 应答」，所以这里必须丢弃。
+    # 场景用 mock 固定「该名字所在区已证明签名（_zone_has_ds=True）」，
+    # 因为合成世界整体被代答时连 DS 都拿不到，无法证明"它是签名区"。
+    eng2, _h2 = _split_engine(SplitWorld(v6_glue=True))
+    eng2._ipv4_verify = "strict"
+
+    async def _fake_zone_has_ds(_name):
+        return True
+
+    async def _fake_iterate(qname, qtype, depth=0, rdclass=1):
+        m = dns.message.make_response(dns.message.make_query(qname, qtype))
+        if qtype == dns.rdatatype.A:
+            m.answer.append(_rr(qname, "A", "203.0.113.7"))
+        m._hijacked_path = True
+        m._answer_ip = "10.9.9.9"
+        m._answer_family = "4"
+        return m
+
+    eng2._dnssec._zone_has_ds = _fake_zone_has_ds
+    eng2._iterate = _fake_iterate
+    cap.msgs.clear()
+    lg.addHandler(cap)
+    lg.setLevel(logging.WARNING)
+    try:
+        got = await eng2.resolve("www.secure.test.", dns.rdatatype.A)
+    finally:
+        lg.removeHandler(cap)
+        lg.setLevel(_old_level)
+    _downgraded = sum(1 for m in cap.msgs
+                      if m.startswith("DNSSEC 无法验证，降级放行"))
+    check("I8b 签名区 + 代答族 → 丢弃（绝不降级放行）",
+          got is None and _downgraded == 0,
+          "got=%s downgraded=%d stats=%s"
+          % (got is not None, _downgraded, eng2.stats))
 
     return all(ok for _, ok in RESULTS[start_ok:])
 
