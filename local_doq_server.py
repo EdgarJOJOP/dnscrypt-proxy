@@ -413,7 +413,10 @@ class LocalDoQServer:
             cd_bit = bool(query.flags & dns.flags.CD)
         except Exception:
             cd_bit = False
-        return (question.name, question.rdtype, question.rdclass, do_bit, cd_bit)
+        # name 用规范化小写字符串：Name 的哈希/比较走 Python 层 fullcompare，
+        # 是缓存命中路径的主要开销之一。等价性见 plain_dns_server 同名方法。
+        return (str(question.name).lower(), question.rdtype, question.rdclass,
+                do_bit, cd_bit)
 
     @staticmethod
     def _is_negative_response(msg) -> bool:
@@ -625,7 +628,8 @@ class LocalDoQServer:
                     status = "blocked"
                     # 缓存键**不含 DO/CD**（拦截响应与 DNSSEC 无关，详见 plain_dns_server 注释）；
                     # 并**先查缓存**，命中直接返回。
-                    _block_key = (question.name, question.rdtype, question.rdclass)
+                    _block_key = (str(question.name).lower(),
+                                  question.rdtype, question.rdclass)
                     if self.config.cache_enabled:
                         _hit_wire = await self.cache.get_wire(_block_key)
                         if _hit_wire is not None:
@@ -684,20 +688,26 @@ class LocalDoQServer:
                 else:
                     response_wire = result_wire
                     status = "resolved"
-                if self.config.cache_enabled and status == "resolved":
+                # 上游成功：只解析一次，缓存/排序/ID 回填共用。
+                # AAAA 优先排序**不依赖 cache_enabled**：缓存关闭时上游响应也必须
+                # 按 AAAA-first 返回，否则 DoQ 与 DoH / plain 的行为不一致（旧实现
+                # 把排序写在 cache_enabled 分支内，关闭缓存即丢失排序）。
+                if status == "resolved" and result_wire is not None:
                     try:
                         response_msg = dns.message.from_wire(result_wire)
-                        # AAAA 优先于 A 排序（确保缓存中数据顺序一致）
                         reorder_answer_aaaa_first(response_msg)
                         if response_msg.id != query.id:
                             response_msg.id = query.id
-                        is_negative = self._is_negative_response(response_msg)
-                        cached_wire = await self.cache.set(
-                            cache_key, response_msg, is_negative)
-                        response_wire = (cached_wire if cached_wire is not None
-                                         else response_msg.to_wire())
+                        if self.config.cache_enabled:
+                            is_negative = self._is_negative_response(response_msg)
+                            cached_wire = await self.cache.set(
+                                cache_key, response_msg, is_negative)
+                            response_wire = (cached_wire if cached_wire is not None
+                                             else response_msg.to_wire())
+                        else:
+                            response_wire = response_msg.to_wire()
                     except Exception as e:
-                        logger.debug("DoQ 缓存写入异常: %s", e)
+                        logger.debug("DoQ 上游响应处理异常: %s", e)
 
             await self._log_query(client_ip, qname, qtype_name, status, block_reason)
 

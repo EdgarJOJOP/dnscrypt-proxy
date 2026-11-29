@@ -1220,7 +1220,10 @@ class DoHServer:
             cd_bit = bool(query.flags & dns.flags.CD)
         except Exception:
             cd_bit = False
-        key = (question.name, question.rdtype, question.rdclass, do_bit, cd_bit)
+        # name 用规范化小写字符串：Name 的哈希/比较走 Python 层 fullcompare，
+        # 是缓存命中路径的主要开销之一。等价性见 plain_dns_server 同名方法。
+        key = (str(question.name).lower(), question.rdtype, question.rdclass,
+               do_bit, cd_bit)
         return key + (source,) if source else key
 
     @staticmethod
@@ -1522,7 +1525,8 @@ class DoHServer:
                     # 由 _sweep_cache_after_filter_load 反向清理，避免旧拦截条目
                     # 把客户端挡到 TTL 到期。
                     # 缓存键**不含 DO/CD**（拦截响应与 DNSSEC 无关，详见 plain_dns_server 注释）
-                    _block_key = (question.name, question.rdtype, question.rdclass)
+                    _block_key = (str(question.name).lower(),
+                                  question.rdtype, question.rdclass)
                     if self.config.cache_enabled:
                         # 先查缓存：命中就直接返回（避免每次重新构造/写缓存）
                         _hit = await self.cache.get(_block_key)
@@ -1788,7 +1792,8 @@ class DoHServer:
                     status = "blocked"
                     # 缓存键**不含 DO/CD**（拦截响应与 DNSSEC 无关，详见 plain_dns_server 注释）；
                     # 并**先查缓存**，命中直接返回，避免每次重新构造/写缓存。
-                    _block_key = (question.name, question.rdtype, question.rdclass)
+                    _block_key = (str(question.name).lower(),
+                                  question.rdtype, question.rdclass)
                     if self.config.cache_enabled:
                         _hit_wire = await self.cache.get_wire(_block_key)
                         if _hit_wire is not None:

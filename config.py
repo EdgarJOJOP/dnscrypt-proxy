@@ -979,9 +979,13 @@ class Config:
                         upstream.dnssec.require_rrsig 决定放行/丢弃）。
           corroborate = **最大有效能防中间人**：这类应答（连同整条链）必须再用
                         「真族」（通常是 IPv6）重解析同一问题做交叉印证——
-                        真族答案可用 DNSSEC 验签，两者不一致即判为疑似中间人
-                        并丢弃；真族拿不到该名字时按 require_rrsig 降级放行
-                        并在日志里标注「未验证」。
+                        真族答案可用 DNSSEC 验签。判定分两级：
+                          * 结构性矛盾（rcode / CNAME 链 / 记录类型结构 /
+                            RRSIG 存在性不同）→ 疑似中间人，计 mismatch 并告警；
+                          * 仅 A/AAAA 地址内容不同 → CDN 按源地址族调度与轮转
+                            的正常行为，计 cdn_variance，不告警。
+                        两种情况都改用真族答案；真族拿不到该名字时按
+                        require_rrsig 降级放行并在日志里标注「未验证」。
           none        = 不做额外校验（只保可用性，不建议）。
 
         非法值一律退回 strict（安全优先，绝不因手误静默降级）。

@@ -465,3 +465,4 @@ def make_block_response(query, config=None, *, negative_ttl=None):
         # 保证拦截本身不失败。
         pass
     return response
+

@@ -3297,7 +3297,7 @@ def _m_expected():
         True, "secure", secure=1, mismatch=1, corr=1,
         answer="10.0.0.21")
     E[("ipv4", "corroborate", "strip")] = _m_exp(
-        True, "secure", secure=1, corr=1, answer="10.0.0.21")
+        True, "secure", secure=1, mismatch=1, corr=1, answer="10.0.0.21")
     E[("ipv4", "corroborate", "nxdomain")] = _m_exp(
         True, "secure", secure=1, mismatch=1, corr=1,
         answer="10.0.0.21")
