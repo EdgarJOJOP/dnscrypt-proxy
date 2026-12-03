@@ -1701,7 +1701,21 @@ class ARPProtection:
 
     @staticmethod
     async def _arp_get_mac_windows(ip: str) -> Optional[str]:
-        """Windows: 通过 arp -a 获取指定 IP 的 MAC 地址"""
+        """Windows: 读取本机 ARP 表获取指定 IP 的 MAC。
+
+        优先走 iphlpapi!GetIpNetTable（进程内、微秒级、不启动 arp.exe）；
+        表读取失败才回退 ``arp -a`` 子进程。
+        """
+        try:
+            from net_probe import get_arp_table
+            table = get_arp_table()
+        except Exception:
+            table = None
+        if table is not None:
+            mac = table.get(ip)
+            return mac.upper() if mac else None
+
+        # —— 回退：arp -a ——
         try:
             proc = await asyncio.create_subprocess_exec(
                 "arp", "-a", ip,
@@ -1733,7 +1747,17 @@ class ARPProtection:
 
     @staticmethod
     async def _arp_get_mac_linux(ip: str) -> Optional[str]:
-        """Linux: 通过 ip neigh 获取指定 IP 的 MAC 地址"""
+        """Linux: 读取 /proc/net/arp 获取指定 IP 的 MAC（不启动 ip neigh）。"""
+        try:
+            from net_probe import get_arp_table
+            table = get_arp_table()
+        except Exception:
+            table = None
+        if table is not None:
+            mac = table.get(ip)
+            return mac.upper() if mac else None
+
+        # —— 回退：ip neigh ——
         try:
             proc = await asyncio.create_subprocess_exec(
                 "ip", "neigh", "show", ip,
@@ -1948,22 +1972,47 @@ class ARPProtection:
 
     async def _detect_ip_conflict(self) -> Optional[str]:
         """
-        通过 arp -a 检查本机 IP 是否有多个不同 MAC 地址（IP 冲突）。
+        检查本机 IP 在 ARP/邻居表中是否被别的 MAC 占用（IP 冲突）。
+
+        优先进程内读表（Windows=GetIpNetTable，Linux=/proc/net/arp），
+        读取失败才回退到 ``arp -a`` / ``ip neigh`` 子进程。
         返回冲突描述信息，无冲突则返回 None。
         """
         if not self._local_ipv4:
             return None
 
+        # 先 ping 本机 IP，触发 ARP 解析（否则本机 IP 可能不在 ARP/邻居表中，检测常不命中）
+        # 走统一入口 _ping_icmp：优先进程内原生 ICMP，环境不支持才回退 ping.exe。
         try:
-            # 先 ping 本机 IP，触发 ARP 解析（否则本机 IP 可能不在 ARP/邻居表中，检测常不命中）
-            # （修复 M9：注释声称的 ping 步骤此前未实现）
-            try:
-                if sys.platform == "win32":
-                    await self._ping_icmp_windows(self._local_ipv4, timeout_ms=1000)
-                else:
-                    await self._ping_icmp_linux(self._local_ipv4, timeout_ms=1000)
-            except Exception:
-                pass
+            await ARPProtection._ping_icmp(
+                self._local_ipv4, timeout_ms=1000, use_tcp_fallback=False)
+        except Exception:
+            pass
+
+        # —— 进程内读 ARP 表（无子进程）——
+        try:
+            from net_probe import get_arp_table
+            native_table = get_arp_table()
+        except Exception:
+            native_table = None
+        if native_table is not None:
+            entry_mac = native_table.get(self._local_ipv4)
+            if not entry_mac:
+                return None
+            local_macs_norm = ({self._mac_normalize(x) for x in self._local_macs}
+                               if self._local_macs else set())
+            if self._local_mac:
+                local_macs_norm.add(self._mac_normalize(self._local_mac))
+            if not local_macs_norm:
+                logger.debug("IP冲突检测: 本机 MAC 未知，跳过 ARP 表判定（防误报）")
+                return None
+            if self._mac_normalize(entry_mac) not in local_macs_norm:
+                return (f"IP冲突检测: 本机 {self._local_ipv4} 在 ARP 表中被 "
+                        f"MAC {entry_mac} 占用，可能有另一设备使用相同 IP")
+            return None
+
+        # —— 回退：系统命令（arp -a / ip neigh）——
+        try:
             # 查询 ARP/邻居表
             if sys.platform == "win32":
                 proc = await asyncio.create_subprocess_exec(
@@ -2355,10 +2404,22 @@ class ARPProtection:
             被投毒的网关列表 [(gateway_ip, 预期MAC, 实际MAC), ...]
         """
         poisoned = []
+        # 一次读表，多网关共用（避免每个网关都重复调用 GetIpNetTable）。
+        native_table = None
+        try:
+            from net_probe import get_arp_table
+            native_table = get_arp_table()
+        except Exception:
+            native_table = None
+
         for gw_ip, expected_mac, vlan_id in self.gateway_pairs:
             if not gw_ip or not expected_mac:
                 continue
-            if sys.platform == "win32":
+            if native_table is not None:
+                actual_mac = native_table.get(gw_ip)
+                if actual_mac:
+                    actual_mac = actual_mac.upper()
+            elif sys.platform == "win32":
                 actual_mac = await self._arp_get_mac_windows(gw_ip)
             else:
                 actual_mac = await self._arp_get_mac_linux(gw_ip)
@@ -4195,6 +4256,32 @@ class ARPProtection:
         return result["reachable"]
 
     @staticmethod
+    async def _native_icmp_detailed(ip: str, timeout_ms: int) -> Optional[dict]:
+        """进程内原生 ICMP 探测（不启动子进程）。
+
+        返回 None 表示本环境无法原生探测（权限/安全软件拦截/模块缺失），
+        调用方必须回退到系统 ping 命令。
+        """
+        try:
+            from net_probe import ping_async
+        except Exception:
+            return None
+        try:
+            res = await ping_async(ip, timeout_ms)
+        except Exception:
+            return None
+        if res is None:
+            return None
+        return {
+            "reachable": bool(res.get("reachable")),
+            "icmp_type": res.get("icmp_type"),
+            "icmp_code": res.get("icmp_code"),
+            "from_ip": res.get("from_ip"),
+            "saw_reply": bool(res.get("saw_reply")),
+            "stdout_lines": [],
+        }
+
+    @staticmethod
     async def _ping_icmp_detailed(ip: str, timeout_ms: int,
                                    use_tcp_fallback: bool = True,
                                    gateway_ip: str = None,
@@ -4219,13 +4306,17 @@ class ARPProtection:
             - gateway_unreachable: 是否来自网关的 Destination Unreachable
             - diagnosis: "destination_unreachable" | "timeout" | "echo_reply" | "tcp_ok" | "tcp_fail"
         """
-        if sys.platform == "win32":
-            # Windows: 直接用 ping.exe（raw socket 与 asyncio IOCP 不兼容，
-            # 且接收缓冲区的 IP 头偏移与 Linux 不同，导致 ~100% 误判超时）
-            result = await ARPProtection._ping_icmp_windows_detailed(ip, timeout_ms)
-        else:
-            # Linux: 同样用系统 ping 命令，raw socket 在 WSL/容器/VM 中不可靠
-            result = await ARPProtection._ping_icmp_linux_system_detailed(ip, timeout_ms)
+        # 优先进程内原生 ICMP（Windows=iphlpapi!IcmpSendEcho，Linux=raw
+        # socket）：0.5s 一次的网关心跳不再每轮 fork 一个 ping.exe。
+        # 任何「本环境不支持」都返回 None，此时回退到系统 ping 命令，
+        # 保证断网判定语义与旧实现完全一致。
+        result = await ARPProtection._native_icmp_detailed(ip, timeout_ms)
+        if result is None:
+            if sys.platform == "win32":
+                # 回退：解析 ping.exe 输出（保留原来的 Dest Unreachable 解析）
+                result = await ARPProtection._ping_icmp_windows_detailed(ip, timeout_ms)
+            else:
+                result = await ARPProtection._ping_icmp_linux_system_detailed(ip, timeout_ms)
 
         # 分析诊断结果
         if result.get("reachable"):
@@ -4385,9 +4476,9 @@ class ARPProtection:
 
     @staticmethod
     async def _ping_icmp_windows(ip: str, timeout_ms: int) -> bool:
-        """Windows ICMP Echo：跑 ping.exe，带超时安全包装"""
-        result = await ARPProtection._ping_icmp_windows_detailed(ip, timeout_ms)
-        return result["reachable"]
+        """[兼容保留] 统一走 _ping_icmp：原生 ICMP 优先，失败才回退 ping.exe。"""
+        return await ARPProtection._ping_icmp(
+            ip, timeout_ms, use_tcp_fallback=False)
 
     @staticmethod
     async def _ping_icmp_windows_detailed(ip: str, timeout_ms: int) -> dict:
@@ -4592,9 +4683,9 @@ class ARPProtection:
 
     @staticmethod
     async def _ping_icmp_linux(ip: str, timeout_ms: int) -> bool:
-        """Linux：使用 raw ICMP 套接字发送 Echo 请求"""
-        result = await ARPProtection._ping_icmp_linux_detailed(ip, timeout_ms)
-        return result["reachable"]
+        """[兼容保留] 统一走 _ping_icmp：原生 ICMP 优先，失败才回退系统 ping。"""
+        return await ARPProtection._ping_icmp(
+            ip, timeout_ms, use_tcp_fallback=False)
 
     @staticmethod
     async def _ping_icmp_linux_detailed(ip: str, timeout_ms: int) -> dict:

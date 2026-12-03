@@ -636,6 +636,41 @@ class NDPProtection:
         result = await self._ping_ipv6_detailed(target, timeout_sec=max(1, timeout_ms // 1000))
         return result["reachable"]
 
+    @staticmethod
+    async def _native_icmp_v6_detailed(target: str, timeout_ms: int) -> Optional[dict]:
+        """进程内原生 ICMPv6 探测（不启动 ping -6 子进程）。
+
+        返回 None 表示本环境不支持，调用方回退系统命令。
+        """
+        try:
+            from net_probe import ping_async
+        except Exception:
+            return None
+        try:
+            res = await ping_async(target, timeout_ms)
+        except Exception:
+            return None
+        if res is None:
+            return None
+
+        icmp_type = res.get("icmp_type")
+        icmp_code = res.get("icmp_code")
+        # net_probe 内部统一用 ICMPv4 编号（0=EchoReply, 3=DestUnreach），
+        # 这里换回 ICMPv6 语义（129=EchoReply, 1=DestUnreach），与本文件
+        # 解析 ping -6 输出时的取值保持一致。
+        if icmp_type == 0:
+            icmp_type, icmp_code = 129, 0
+        elif icmp_type == 3:
+            icmp_type = 1
+            icmp_code = 0 if icmp_code == 0 else 3
+        return {
+            "reachable": bool(res.get("reachable")),
+            "icmp_type": icmp_type,
+            "icmp_code": icmp_code,
+            "from_ip": res.get("from_ip"),
+            "saw_reply": bool(res.get("saw_reply")),
+        }
+
     async def _ping_ipv6_detailed(self, target: str, timeout_sec: int = 3) -> dict:
         """
         IPv6 ICMP 详细探测 — 解析 ping -6 输出提取 ICMPv6 信息。
@@ -651,6 +686,11 @@ class NDPProtection:
             {"reachable": bool, "icmp_type": int|None, "icmp_code": int|None,
              "from_ip": str|None, "saw_reply": bool}
         """
+        native = await NDPProtection._native_icmp_v6_detailed(
+            target, int(max(1, timeout_sec) * 1000))
+        if native is not None:
+            return native
+
         try:
             if sys.platform == "win32":
                 proc = await asyncio.create_subprocess_exec(

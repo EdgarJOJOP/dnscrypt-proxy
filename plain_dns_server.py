@@ -622,7 +622,7 @@ class PlainDNSServer:
     async def _udp_worker_loop(self):
         """常驻 UDP worker：从队列取查询并处理，异常不退出循环"""
         q = self._udp_queue
-        while True:
+        while self._running:
             try:
                 data, addr, transport = await q.get()
             except asyncio.CancelledError:
@@ -1231,6 +1231,14 @@ class PlainDNSServer:
             logger.info("普通 DNS 服务器 (UDP/TCP 53) 已关闭（可在配置中启用）")
             return
 
+        # 幂等：网络抖动时 start_local_servers() 会在每次「恢复成功」后调用
+        # start()。重复执行会重建 worker 并覆盖 _udp_worker_tasks，上一批
+        # worker 就永远没人 cancel —— 退出时 asyncio 报
+        # "Task was destroyed but it is pending"（实测 2 个 worker 全部泄漏）。
+        if self._running:
+            logger.debug("普通 DNS 服务器已在运行，忽略重复 start()")
+            return
+
         loop = asyncio.get_running_loop()
 
         started = False
@@ -1241,6 +1249,9 @@ class PlainDNSServer:
             asyncio.create_task(self._udp_worker_loop())
             for _ in range(self._udp_workers)
         ]
+        # 立刻置位：下面 create_datagram_endpoint / start_server 都是 await 点，
+        # 期间若有第二次 start() 进来，幂等检查能挡住（否则两组 worker 都会起来）。
+        self._running = True
         logger.info("普通 DNS [UDP] 有界 worker 池: %d 个 worker，队列上限 %d",
                     self._udp_workers, self._udp_queue_max)
 
@@ -1305,6 +1316,14 @@ class PlainDNSServer:
 
         if not started:
             logger.error("普通 DNS 未能监听任何地址（UDP/TCP 全部失败），服务未启动")
+            # 一个监听都没起来：回收 worker，避免它们空转到进程退出
+            for task in self._udp_worker_tasks:
+                task.cancel()
+            if self._udp_worker_tasks:
+                await asyncio.gather(*self._udp_worker_tasks,
+                                     return_exceptions=True)
+            self._udp_worker_tasks = []
+            self._udp_queue = None
         self._running = started
 
         # 后台预热根区 DNSKEY：不阻塞监听启动，只在该进程启用迭代解析时做。

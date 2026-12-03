@@ -278,6 +278,12 @@ class DoHFrontend:
 
     async def start(self):
         """启动 TLS 前端（IPv4 必需，IPv6 可选）与 HTTP/3（可选）"""
+        # 幂等：网络恢复回调（start_local_servers）每次成功都会调用 start()。
+        # 重复执行会重建 httpx.AsyncClient（旧连接池泄漏）并重复 bind。
+        if self._servers or self._client is not None:
+            logger.debug("DoH 前端已在运行，忽略重复 start()")
+            return
+
         ssl_context = self._make_ssl_context()
         self._client = httpx.AsyncClient(
             base_url=self._internal_base_url(),

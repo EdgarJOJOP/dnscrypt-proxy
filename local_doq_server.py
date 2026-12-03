@@ -468,6 +468,12 @@ class LocalDoQServer:
             logger.info("本地 DoQ 服务器已禁用")
             return
 
+        # 幂等：网络恢复回调每次成功都会调用 start()，重复执行会重复创建
+        # UDP endpoint 与 _cleanup_loop 任务（旧对象没人 close）。
+        if self._cleanup_task is not None:
+            logger.debug("本地 DoQ 服务器已在运行，忽略重复 start()")
+            return
+
         self._quic_config = self._create_quic_config()
         if self._quic_config is None:
             logger.error("DoQ 服务器启动失败: QUIC 证书无效")
@@ -512,6 +518,14 @@ class LocalDoQServer:
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         if self._transport_v4 is None and self._transport_v6 is None:
             logger.error("本地 DoQ 未能监听任何地址（IPv4/IPv6 全部失败），服务不可用")
+            # 全失败时把清理任务收回并复位，否则幂等检查会认为「已在运行」，
+            # 后续网络恢复再也起不来。
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
+            self._cleanup_task = None
 
     async def stop(self):
         """停止 DoQ 服务器"""

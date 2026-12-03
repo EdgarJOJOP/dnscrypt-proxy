@@ -155,8 +155,15 @@ class _QuietThirdPartyFilter(logging.Filter):
 _QUIET_THIRD_PARTY_FILTER = _QuietThirdPartyFilter()
 
 
-def setup_logging(log_dir: str = "logs", max_log_size_mb: int = 100):
-    """配置日志系统（所有文件日志均带自动裁剪功能）"""
+def setup_logging(log_dir: str = "logs", max_log_size_mb: int = 100,
+                  level: int = logging.INFO):
+    """配置日志系统（所有文件日志均带自动裁剪功能）。
+
+    level: root logger 与文件 handler 的级别，默认 INFO。
+           历史默认是 DEBUG —— 每条 DNS 查询的迭代/缓存/上游细节都会写进
+           proxy.log（实测 1.5 小时 16MB），既是磁盘 I/O 尖峰也是无谓开销。
+           配置项 ``logging.level`` 会在配置加载后覆盖这里的默认值。
+    """
     log_path = Path(PROJECT_ROOT) / log_dir
     log_path.mkdir(parents=True, exist_ok=True)
 
@@ -165,7 +172,7 @@ def setup_logging(log_dir: str = "logs", max_log_size_mb: int = 100):
         log_path / "proxy.log", max_log_size_mb=max_log_size_mb,
         encoding="utf-8", mode="a",
     )
-    file_handler.setLevel(logging.DEBUG)
+    file_handler.setLevel(level)
     file_handler.setFormatter(logging.Formatter(LOG_FORMAT, DATE_FORMAT))
     file_handler.addFilter(_SANITIZE_LOG_FILTER)
     file_handler.addFilter(_QUIET_THIRD_PARTY_FILTER)
@@ -178,7 +185,7 @@ def setup_logging(log_dir: str = "logs", max_log_size_mb: int = 100):
     console_handler.addFilter(_QUIET_THIRD_PARTY_FILTER)
 
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)
+    root_logger.setLevel(level)
     root_logger.addHandler(file_handler)
     root_logger.addHandler(console_handler)
 
@@ -345,6 +352,126 @@ def apply_cpu_affinity(config, *, cpu_ids=None, setter=None) -> Optional[List[in
         min(available), max(available), len(available),
     )
     return target
+
+
+# Windows SetPriorityClass 的类常量（winbase.h）
+_WIN_PRIORITY_CLASS = {
+    "idle": 0x00000040,          # IDLE_PRIORITY_CLASS
+    "below_normal": 0x00004000,  # BELOW_NORMAL_PRIORITY_CLASS
+    "normal": 0x00000020,        # NORMAL_PRIORITY_CLASS
+    "above_normal": 0x00008000,  # ABOVE_NORMAL_PRIORITY_CLASS
+    "high": 0x00000080,          # HIGH_PRIORITY_CLASS
+}
+
+# POSIX nice 值（越大越不优先；nice 19 = 最低，负数需要 root）
+_POSIX_NICE = {
+    "idle": 19,
+    "below_normal": 10,
+    "normal": 0,
+    "above_normal": -5,
+    "high": -10,
+}
+
+
+def apply_process_priority(config, *, setter=None) -> Optional[str]:
+    """按 performance.priority 调整本进程优先级。
+
+    必须在创建线程池/开始服务之前调用：Windows 的优先级类对整个进程生效，
+    之后新建的线程（包括 asyncio 与线程池）都会继承。
+
+    Args:
+        config: Config 对象，读取 process_priority。
+        setter: 测试注入的 setter(level)；None 时走平台实现。
+
+    Returns:
+        实际设置的级别名；performance.priority=none 或设置失败时返回 None。
+    """
+    log = logging.getLogger("dns-proxy.app")
+    try:
+        level = str(getattr(config, "process_priority", "below_normal") or "below_normal")
+    except Exception:
+        level = "below_normal"
+
+    if level == "none":
+        log.info("进程优先级: 保持启动时的优先级（performance.priority=none）")
+        return None
+
+    if setter is not None:
+        setter(level)
+        return level
+
+    if sys.platform == "win32":
+        cls = _WIN_PRIORITY_CLASS.get(level)
+        if cls is None:
+            log.warning("未知的进程优先级 %r（可选 idle/below_normal/normal/"
+                        "above_normal/high/none），改用 below_normal", level)
+            level, cls = "below_normal", _WIN_PRIORITY_CLASS["below_normal"]
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.SetPriorityClass.restype = ctypes.c_int
+            handle = kernel32.GetCurrentProcess()
+            if kernel32.SetPriorityClass(handle, cls):
+                log.info("进程优先级: 已设为 %s（SetPriorityClass=0x%X）", level, cls)
+                return level
+            log.warning("进程优先级: SetPriorityClass(%s) 失败，错误码 %d",
+                        level, ctypes.get_last_error())
+            return None
+        except Exception as e:
+            log.warning("进程优先级: 设置失败（%s），保持默认", e)
+            return None
+
+    # Linux / macOS
+    try:
+        target = _POSIX_NICE.get(level, 10)
+        current = os.nice(0)
+        delta = target - current
+        if delta:
+            os.nice(delta)
+        log.info("进程优先级: 已设为 %s（nice %d → %d）",
+                 level, current, os.nice(0))
+        return level
+    except Exception as e:
+        log.warning("进程优先级: 设置失败（%s），保持默认", e)
+        return None
+
+
+# ======================== 子进程窗口抑制 ========================
+
+
+def _install_no_window_subprocess_patch() -> bool:
+    """Windows: 让本进程创建的所有子进程都不弹控制台窗口。
+
+    主进程如果没有控制台（pythonw / PyInstaller --noconsole / 计划任务隐藏
+    启动），CreateProcess 会给每个控制台子进程（netsh / ipconfig / arp / ping
+    …）新建一个控制台窗口并抢前台，全屏游戏会被踢出独占模式。
+
+    这里统一包一层 ``asyncio.create_subprocess_exec``，默认带上
+    ``CREATE_NO_WINDOW``；调用方自己显式传了 ``creationflags`` 的不会被覆盖
+    （例如 ntp_sync.py 已经自己加了）。
+
+    Returns:
+        True 表示补丁已生效（或本来就生效）。
+    """
+    if sys.platform != "win32":
+        return False
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not flags:
+        return False
+
+    original = asyncio.create_subprocess_exec
+    if getattr(original, "_dns_no_window", False):
+        return True
+
+    def wrapper(*args, **kwargs):
+        kwargs.setdefault("creationflags", flags)
+        return original(*args, **kwargs)
+
+    wrapper._dns_no_window = True
+    asyncio.create_subprocess_exec = wrapper
+    return True
 
 
 # ======================== 主应用 ========================
@@ -1286,7 +1413,14 @@ class DNSProxyApp:
         else:
             # Windows: 没有真正的 exec，保持原有方式
             try:
-                subprocess.Popen([sys.executable] + sys.argv, close_fds=True)
+                # CREATE_NO_WINDOW：主进程若是 pythonw / PyInstaller
+                # --noconsole 打包（没有控制台），直接 Popen python.exe/main.exe
+                # 会新建一个控制台窗口并抢前台——全屏游戏会被踢出独占模式。
+                subprocess.Popen(
+                    [sys.executable] + sys.argv,
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             except Exception as e:
                 logger.error("Restart failed: %s", e)
                 return
@@ -1418,6 +1552,14 @@ async def main_async(config_path: Optional[str] = None):
     logger_root = setup_logging(max_log_size_mb=100)
     logger = logger_root  # 给异常处理器等使用
 
+    # Windows: 所有子进程统一加 CREATE_NO_WINDOW，避免主进程无控制台时
+    # 每次 netsh/ipconfig/arp 都弹一个黑窗抢前台（必须在任何子进程之前装）。
+    try:
+        if _install_no_window_subprocess_patch():
+            logger.info("子进程窗口: 已启用 CREATE_NO_WINDOW（不会抢前台焦点）")
+    except Exception as e:
+        logger.debug("子进程窗口补丁安装失败: %s", e)
+
     # 记录 PYTHONMALLOC 分配器状态（用户设置 PYTHONMALLOC=mimalloc 时验证生效）
     _pymalloc = os.environ.get("PYTHONMALLOC", "")
     if _pymalloc:
@@ -1432,6 +1574,33 @@ async def main_async(config_path: Optional[str] = None):
     # 末尾的 effective_cpu_cores 个核（Linux/Windows 同语义），避免与
     # 其它软件争抢编号最大的核。
     apply_cpu_affinity(app.config)
+
+    # 进程优先级：要在 initialize() 创建线程池之前设置。默认 below_normal，
+    # 避免后台 DNS 与前台全屏游戏抢时间片（配置项 performance.priority）。
+    apply_process_priority(app.config)
+
+    # 原生 ICMP 开关：关闭后所有探测回退到 ping.exe（配置项
+    # network_monitor.native_ping，默认 true = 不起子进程）。
+    try:
+        from net_probe import set_enabled as _set_native_ping
+        _set_native_ping(app.config.native_ping)
+        logger.info("ICMP 探测: %s",
+                    "进程内原生（无子进程）" if app.config.native_ping
+                    else "系统 ping 命令")
+    except Exception as e:
+        logger.debug("ICMP 探测: 原生模块加载失败，回退系统 ping（%s）", e)
+
+    # 用配置文件中的日志级别更新 root logger 与文件 handler
+    try:
+        _lvl = app.config.logging_level
+        logger_root.setLevel(_lvl)
+        for _h in logger_root.handlers:
+            if isinstance(_h, TrimFileHandler):
+                _h.setLevel(_lvl)
+        logger_root.info("日志级别: %s（logging.level）",
+                         logging.getLevelName(_lvl))
+    except Exception as e:
+        logging.getLogger("dns-proxy.app").debug("应用日志级别失败: %s", e)
 
     # 用配置文件中的 max_log_size 更新文件日志处理器
     try:
@@ -1501,9 +1670,18 @@ def _elevate():
         try:
             import ctypes, subprocess
             cmdline = subprocess.list2cmdline(sys.argv)
-            ctypes.windll.shell32.ShellExecuteW(
+            rc = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", sys.executable, cmdline, None, 1
             )
+            # ShellExecuteW 的返回值 <= 32 表示失败：
+            #   5    = 拒绝访问（UAC 被组策略/安全软件拦下）
+            #   1223 = 用户点了「否」
+            # 此时必须继续以当前权限运行，不能直接 sys.exit()——否则程序
+            # 会静默退出，用户以为服务在跑，实际一条 DNS 都没转发。
+            if rc <= 32:
+                print(f"UAC 提权被取消或失败（ShellExecuteW={rc}），"
+                      "继续以当前权限运行（ARP 修复功能可能不可用）")
+                return
         except Exception as e:
             print(f"UAC 提权失败: {e}，继续以当前权限运行")
             return

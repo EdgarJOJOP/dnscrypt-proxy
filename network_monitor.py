@@ -1027,36 +1027,48 @@ class NetworkMonitor:
 
     async def _ping(self, target: str) -> bool:
         """
-        使用系统 ping 命令检测连通性
-        跨平台支持 Windows / Linux
-        ICMP 失败时自动尝试 TCP 连接兜底（端口 80/443），
-        防止因 Windows 上 scapy 原始套接字拦截 ping.exe 的 ICMP 回复导致的误判。
+        ICMP 连通性检测（进程内原生 ICMP 优先，失败回退系统 ping 命令）。
+        ICMP 不通时再用 TCP 443/80 兜底，避免「目标屏蔽 ICMP」被误判成断网。
         """
         is_ipv6 = ":" in target
-        if sys.platform == "win32":
-            cmd = ["ping", "-n", "1", "-w", str(int(self._ping_timeout * 1000))]
-            if is_ipv6:
-                cmd.append("-6")
-            cmd.append(target)
-        else:
-            cmd = ["ping", "-c", "1", "-W", str(self._ping_timeout)]
-            cmd.append(target)
 
+        # 优先进程内原生 ICMP（Windows=iphlpapi，Linux=raw socket）：
+        # 外网探测同样不再 fork ping.exe。返回 None 表示本环境不支持，
+        # 回退到下面的系统 ping 命令 + TCP 兜底。
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(proc.wait(), timeout=self._ping_timeout + 1)
-            if proc.returncode == 0:
-                return True
-        except (asyncio.TimeoutError, FileNotFoundError, OSError):
-            pass
+            from net_probe import ping_async as _native_ping
+            _native = await _native_ping(target, int(self._ping_timeout * 1000))
+        except Exception:
+            _native = None
 
-        # ICMP 失败时尝试 TCP 连接兜底（端口 443/80）
-        # Windows 上 scapy 的 L2pcapListenSocket 可能会拦截 ping.exe 的 ICMP Echo Reply，
-        # 导致 ping.exe 超时返回非零退出码。TCP 兜底不受 scapy 原始套接字影响。
+        if _native is not None and _native.get("reachable"):
+            return True
+        if _native is None:
+            # —— 回退：系统 ping 命令 ——
+            if sys.platform == "win32":
+                cmd = ["ping", "-n", "1", "-w", str(int(self._ping_timeout * 1000))]
+                if is_ipv6:
+                    cmd.append("-6")
+                cmd.append(target)
+            else:
+                cmd = ["ping", "-c", "1", "-W", str(self._ping_timeout)]
+                cmd.append(target)
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=self._ping_timeout + 1)
+                if proc.returncode == 0:
+                    return True
+            except (asyncio.TimeoutError, FileNotFoundError, OSError):
+                pass
+
+        # ICMP 失败（原生或 ping.exe 任一路径）后统一走 TCP 兜底。
+        # 这一步不能因为换了探测方式就跳过：目标屏蔽 ICMP 但 443 可达时，
+        # 原实现判「通」，漏掉兜底会把这种情况误判成断网。
         if await self._tcping(target, port=443):
             return True
         if not is_ipv6:

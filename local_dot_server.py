@@ -169,6 +169,12 @@ class LocalDoTServer:
             logger.info("本地 DoT 服务器已禁用")
             return
 
+        # 幂等：网络恢复回调（start_local_servers）每次成功都会调用 start()，
+        # 重复执行会重复 bind / 覆盖 server 对象，旧监听没人 close。
+        if self._server_v4 is not None or self._server_v6 is not None:
+            logger.debug("本地 DoT 服务器已在运行，忽略重复 start()")
+            return
+
         self._ssl_context = self._create_ssl_context()
         if self._ssl_context is None:
             logger.error("DoT 服务器启动失败: SSL 证书无效")

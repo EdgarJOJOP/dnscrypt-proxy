@@ -407,8 +407,8 @@ filter:
     # 注释掉的全网收集的adguard拦截规则总和，容易误拦截
     # 说明：以 # 开头的行就是 YAML 注释，程序不会下载/加载它；
     #       日志里的「远程:N」只统计下面未注释的条目数量。
+    #- https://gh-proxy.org/https://raw.githubusercontent.com/hululu1068/AdGuard-Rule/main/rule/domain.txt
     - https://cdn.jsdelivr.net/gh/hululu1068/AdGuard-Rule@main/rule/domain.txt
-    #- https://cdn.jsdelivr.net/gh/hululu1068/AdGuard-Rule@main/rule/domain.txt
     #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt
     #- https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
   update_interval: 24
@@ -424,6 +424,13 @@ filter:
 # ============================================================
 logging:
   enabled: true
+  # 系统日志级别（proxy.log）：DEBUG / INFO / WARNING / ERROR / CRITICAL
+  #   DEBUG = 每条 DNS 查询的迭代跳、缓存命中、上游切换细节全写（实测
+  #           1.5 小时 16MB，还会触发整文件重写裁剪造成磁盘 I/O 尖峰）
+  #   INFO  = 只写启动、上游切换、断网恢复、告警/错误等关键事件（推荐）
+  # 注意：这里只管 proxy.log；下面 detailed 控制的是请求日志 dns_queries.log
+  #   的字段详略，两者独立。
+  level: INFO
   buffer_size: 500          # 内存缓冲条目数，达到后写入文件并清空
   flush_interval: 10        # 定时刷新间隔（秒）
   log_dir: logs
@@ -473,6 +480,15 @@ tls:
 # ============================================================
 network_monitor:
   enabled: true
+  # 原生 ICMP 探测（true=进程内发包，false=回退系统 ping 命令）。
+  #   true：Windows 走 iphlpapi!IcmpSendEcho（普通用户权限即可，不需要
+  #         Npcap/管理员），Linux 走 raw socket（需要 root 或 CAP_NET_RAW）。
+  #         0.5s 一次的网关心跳不再 fork ping.exe，也就不会出现
+  #         「每 0.5 秒一个新进程 / 无控制台时闪一个黑窗」的问题。
+  #   false：完全回到旧的 ping.exe 解析路径（调试/兼容用）。
+  # 无论 true/false，遇到本环境不支持都会自动回退到系统 ping，断网判定
+  # 语义保持不变。
+  native_ping: true
   # 网关检测间隔（秒）。原 0.05s（20 次/秒）过于激进：Windows 上一次
   # ping 子进程的启动+回包本身就常超过 50ms，相邻两次探测互相排队，
   # 丢包率被算虚（实测 v4gw=8/10 下一轮直接 0/10），于是误判
@@ -625,6 +641,21 @@ performance:
   monitor_interval: 10      # 资源监控间隔（秒）；10s 才能及时抓住启动后/清缓存时的内存峰值
   aggressive_gc: true       # 低负载时主动 GC
   gc_interval: 60           # GC 触发间隔（秒）
+  # ============================================================
+  # 进程优先级（Windows: SetPriorityClass / Linux: nice）
+  #
+  #   idle         最低（nice 19）—— 只在系统空闲时跑，DNS 响应会变慢
+  #   below_normal 次低（nice 10）—— 推荐：全屏游戏在前台时完全不抢时间片
+  #   normal       普通（nice 0）  —— 默认行为，会与游戏争抢 CPU
+  #   above_normal 次高（nice -5）
+  #   high         高（nice -10）—— 不建议，可能拖慢前台程序
+  #   none         不改动，继承启动者（如从管理员终端启动就是 normal）
+  #
+  # 说明：本进程的 asyncio 线程、线程池、以及它 fork 的子进程都会继承这个
+  #   优先级。它不影响 CPU 亲和性（那是 performance.cpu_core_limit 管的）。
+  #   注意：修改后需要重启进程才生效（热加载只覆盖 filter/cache/hosts 等段）。
+  # ============================================================
+  priority: below_normal
   # ============================================================
   # QPS 限速（每秒请求数上限，0=无限制）
   # 所有客户端（含 localhost）共同遵守
